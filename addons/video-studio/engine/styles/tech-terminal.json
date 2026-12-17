@@ -1,0 +1,60 @@
+{
+ "meta": {
+  "look": "Тёмно-синий экран с движущейся сеткой, моноширинный шрифт как в терминале, текст печатается и «расшифровывается», неоновый зелёный, глитч и сканлайны",
+  "good_for": "ИИ, агенты, программирование, автоматизация, технологии, хакерская подача",
+  "signature": "mono шрифт, typewriter с курсором, scramble, шкала прогресса, переходы glitch, эффекты scanlines и rgb_split"
+ },
+ "canvas": {"w": 1080, "h": 1920, "fps": 30, "lang": "ru"},
+ "vars": {"bg": "#070B16", "grid": "#1A2A4A", "fg": "#D8E6FF", "neon": "#39FF88", "warn": "#FF4D6D", "dim": "#5C6B8A"},
+ "fonts": {"code": "mono-bold", "thin": "mono", "head": "black"},
+ "bpm": 128,
+ "audio": {"generate": {"chords": ["Em", "C", "G", "D"]}},
+ "effects": {"scanlines": 0.18, "rgb_split": 2, "vignette": 0.5, "grain": 0.03},
+ "scenes": [
+  {
+   "id": "boot",
+   "dur": "8b",
+   "bg": {"type": "pattern", "kind": "grid", "bg": "$bg", "color": "$grid", "size": 90, "line": 2, "move": [0, 40]},
+   "layers": [
+    {"type": "text", "text": "> agent.run()", "font": "code", "size": 78, "color": "$neon", "x": "8%", "y": "30%", "anchor": "left", "reveal": "typewriter", "cursor": true, "unit_dur": 0.06},
+    {"type": "text", "text": "Я разобрал 1 240 заявок,\nпока ты спал", "font": "code", "size": 62, "color": "$fg", "align": "left", "line_h": 1.25, "x": "8%", "y": "42%", "anchor": "left", "at": "2b", "reveal": "scramble", "stagger": 0.025, "unit_dur": 0.6}
+   ]
+  },
+  {
+   "id": "progress",
+   "dur": "8b",
+   "bg": {"type": "pattern", "kind": "dots", "bg": "$bg", "color": "$grid", "size": 60, "line": 4, "move": [20, 0]},
+   "transition": {"type": "glitch", "dur": 0.3},
+   "layers": [
+    {"type": "text", "text": "ЗАГРУЗКА ЛИДОВ", "font": "thin", "size": 40, "color": "$dim", "tracking": 10, "y": "36%", "in": "fade"},
+    {"type": "shape", "shape": "bar", "w": 820, "h": 34, "radius": 6, "fill": "$neon", "track": "#FFFFFF14", "y": "42%", "keys": [{"t": 0, "progress": 0}, {"t": "5b", "progress": 1, "ease": "inOut"}]},
+    {"type": "text", "text": "0", "count": {"from": 0, "to": 100, "dur": "5b", "ease": "inOut", "suffix": "%"}, "font": "code", "size": 120, "color": "$fg", "y": "50%"},
+    {"type": "text", "text": "**ГОТОВО**", "font": "head", "size": 140, "color": "$fg", "hl_color": "$neon", "y": "62%", "at": "5.5b", "in": "glitch", "loop": "blink"}
+   ]
+  },
+  {
+   "id": "result",
+   "dur": "8b",
+   "bg": {"type": "gradient", "colors": ["#0A1630", "$bg"], "angle": 90},
+   "transition": {"type": "wipe-down", "dur": 0.35, "color": "$neon", "edge_w": 8},
+   "camera": {"beat_zoom": 0.025},
+   "layers": [
+    {"type": "text", "text": "ИТОГ ЗА НОЧЬ", "font": "thin", "size": 40, "color": "$dim", "tracking": 10, "y": "26%", "in": "fade"},
+    {"type": "text", "text": "+37 горячих клиентов", "font": "code", "size": 72, "color": "$neon", "y": "36%", "at": "1b", "in": "slide-right"},
+    {"type": "text", "text": "−4 часа ручной работы", "font": "code", "size": 72, "color": "$warn", "y": "44%", "at": "2b", "in": "slide-left"},
+    {"type": "text", "text": "0 ошибок", "font": "code", "size": 72, "color": "$fg", "y": "52%", "at": "3b", "in": "slide-right"}
+   ]
+  },
+  {
+   "id": "cta",
+   "dur": "6b",
+   "bg": {"type": "pattern", "kind": "grid", "bg": "$bg", "color": "$grid", "size": 90, "line": 2, "move": [0, -60]},
+   "transition": {"type": "glitch", "dur": 0.3},
+   "layers": [
+    {"type": "shape", "shape": "rect", "w": 860, "h": 260, "radius": 18, "fill": "#39FF8814", "stroke": {"w": 4, "color": "$neon"}, "y": "45%", "in": "zoom-in"},
+    {"type": "text", "text": "$ напиши «АГЕНТ»", "font": "code", "size": 66, "color": "$neon", "y": "45%", "at": "0.5b", "reveal": "typewriter", "cursor": true, "unit_dur": 0.05},
+    {"type": "text", "text": "пришлю схему бесплатно", "font": "thin", "size": 42, "color": "$fg", "y": "55%", "at": "3b", "in": "fade"}
+   ]
+  }
+ ]
+}

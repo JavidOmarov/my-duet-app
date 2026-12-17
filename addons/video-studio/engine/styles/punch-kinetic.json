@@ -1,0 +1,220 @@
+{
+ "meta": {
+  "look": "Огромные слова по одному, ударом в такт; фон мигает чёрным и жёлтым; вспышки и глитч на склейках",
+  "good_for": "хук, акция, громкий анонс, мотивация, тренды",
+  "signature": "1-3 слова на экране, заглавные, шрифт black, смена фона каждые 1-2 доли, 120 BPM"
+ },
+ "canvas": {
+  "w": 1080,
+  "h": 1920,
+  "fps": 30,
+  "lang": "ru"
+ },
+ "vars": {
+  "bg": "#0A0A0A",
+  "fg": "#FFFFFF",
+  "accent": "#FFE500",
+  "ink": "#0A0A0A"
+ },
+ "fonts": {
+  "head": "black",
+  "small": "mono-bold"
+ },
+ "bpm": 120,
+ "audio": {
+  "generate": {
+   "chords": [
+    "Am",
+    "F",
+    "C",
+    "G"
+   ]
+  }
+ },
+ "effects": {
+  "grain": 0.05,
+  "beat_zoom": 0.015
+ },
+ "scenes": [
+  {
+   "id": "hook",
+   "dur": "4b",
+   "bg": "$bg",
+   "layers": [
+    {
+     "text": "ХВАТИТ",
+     "font": "head",
+     "size": 210,
+     "case": "upper",
+     "in": "stamp",
+     "y": "36%"
+    },
+    {
+     "text": "ДЕЛАТЬ ЭТО",
+     "font": "head",
+     "size": 130,
+     "at": "1b",
+     "in": "stamp",
+     "y": "49%"
+    },
+    {
+     "text": "**ВРУЧНУЮ**",
+     "font": "head",
+     "size": 150,
+     "at": "2b",
+     "in": "stamp",
+     "y": "61%",
+     "loop": "shake"
+    }
+   ]
+  },
+  {
+   "id": "flip",
+   "dur": "4b",
+   "bg": "$accent",
+   "transition": {
+    "type": "flash",
+    "dur": 0.2
+   },
+   "layers": [
+    {
+     "text": "3 ЧАСА",
+     "font": "head",
+     "size": 230,
+     "color": "$ink",
+     "in": "pop",
+     "y": "42%"
+    },
+    {
+     "text": "В ДЕНЬ",
+     "font": "head",
+     "size": 150,
+     "color": "$ink",
+     "at": "1b",
+     "in": "rise",
+     "y": "55%"
+    },
+    {
+     "type": "shape",
+     "shape": "rect",
+     "w": 760,
+     "h": 22,
+     "fill": "$ink",
+     "y": "48.5%",
+     "at": "2b",
+     "in": "wipe-right",
+     "rotate": -4
+    }
+   ]
+  },
+  {
+   "id": "how",
+   "dur": "6b",
+   "bg": "$bg",
+   "transition": {
+    "type": "glitch",
+    "dur": 0.25
+   },
+   "layers": [
+    {
+     "text": "РЕШЕНИЕ",
+     "font": "small",
+     "size": 54,
+     "color": "$accent",
+     "y": "30%",
+     "in": "fade",
+     "tracking": 8
+    },
+    {
+     "text": "ОДИН\nАГЕНТ",
+     "font": "head",
+     "size": 200,
+     "y": "45%",
+     "reveal": "words",
+     "stagger": 0.25,
+     "unit_fx": "rise"
+    },
+    {
+     "text": "делает это **за тебя**",
+     "font": "head",
+     "size": 84,
+     "y": "62%",
+     "at": "2b",
+     "in": "rise",
+     "hl_style": "box"
+    }
+   ]
+  },
+  {
+   "id": "proof",
+   "dur": "6b",
+   "bg": "$accent",
+   "transition": {
+    "type": "slide-up",
+    "dur": 0.3
+   },
+   "layers": [
+    {
+     "count": {
+      "from": 180,
+      "to": 5,
+      "dur": 1.6,
+      "suffix": " мин"
+     },
+     "font": "head",
+     "size": 220,
+     "color": "$ink",
+     "y": "45%"
+    },
+    {
+     "text": "на ту же работу",
+     "font": "head",
+     "size": 80,
+     "color": "$ink",
+     "y": "56%",
+     "at": "2b",
+     "in": "fade"
+    }
+   ]
+  },
+  {
+   "id": "cta",
+   "dur": "8b",
+   "bg": "$bg",
+   "transition": {
+    "type": "flash",
+    "dur": 0.2
+   },
+   "layers": [
+    {
+     "text": "ПИШИ",
+     "font": "head",
+     "size": 210,
+     "y": "40%",
+     "in": "stamp"
+    },
+    {
+     "text": "«**АГЕНТ**»",
+     "font": "head",
+     "size": 150,
+     "y": "52%",
+     "at": "1b",
+     "in": "stamp",
+     "loop": {
+      "fx": "beat",
+      "amp": 0.05
+     }
+    },
+    {
+     "text": "в комментариях",
+     "font": "small",
+     "size": 56,
+     "y": "62%",
+     "at": "2b",
+     "in": "fade",
+     "color": "$fg"
+    }
+   ]
+  }
+ ]
+}

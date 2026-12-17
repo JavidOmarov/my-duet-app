@@ -1,0 +1,194 @@
+{
+ "meta": {
+  "look": "Экран разделён на «до» и «после», граница плавно едет; подписи на плашках; в конце итог крупно",
+  "good_for": "апгрейд ПК, ремонт, уборка, макияж, сравнение двух вариантов",
+  "signature": "фон split с движущейся линией, две картинки или два цвета, плашки ДО / ПОСЛЕ, переход cover-up"
+ },
+ "canvas": {
+  "w": 1080,
+  "h": 1920,
+  "fps": 30,
+  "lang": "ru"
+ },
+ "vars": {
+  "bg": "#111111",
+  "fg": "#FFFFFF",
+  "accent": "#FF5A36",
+  "chip": "#000000AA"
+ },
+ "fonts": {
+  "head": "black",
+  "body": "bold"
+ },
+ "bpm": 110,
+ "audio": {
+  "generate": {
+   "chords": [
+    "Am",
+    "G",
+    "F",
+    "E"
+   ]
+  }
+ },
+ "effects": {
+  "vignette": 0.3
+ },
+ "scenes": [
+  {
+   "id": "hook",
+   "dur": "4b",
+   "bg": {
+    "type": "image",
+    "src": "assets/samples/photo2.jpg",
+    "kenburns": {
+     "zoom": [
+      1.1,
+      1.0
+     ]
+    },
+    "overlay": "#00000088"
+   },
+   "layers": [
+    {
+     "type": "text",
+     "text": "Было → **стало**",
+     "font": "head",
+     "size": 130,
+     "color": "$fg",
+     "hl_color": "$accent",
+     "y": "45%",
+     "in": "pop"
+    },
+    {
+     "type": "text",
+     "text": "за один день",
+     "font": "body",
+     "size": 60,
+     "color": "$fg",
+     "y": "54%",
+     "at": "1b",
+     "in": "rise"
+    }
+   ]
+  },
+  {
+   "id": "compare",
+   "dur": "10b",
+   "bg": {
+    "type": "split",
+    "dir": "vertical",
+    "a": {
+     "type": "image",
+     "src": "assets/samples/photo2.jpg",
+     "overlay": "#00000055"
+    },
+    "b": {
+     "type": "image",
+     "src": "assets/samples/photo1.jpg"
+    },
+    "move": [
+     0.95,
+     0.05
+    ],
+    "ease": "inOutQuad",
+    "line": "$fg",
+    "line_w": 10
+   },
+   "transition": {
+    "type": "cover-up",
+    "dur": 0.45,
+    "ease": "outExpo"
+   },
+   "layers": [
+    {
+     "type": "text",
+     "text": "ДО",
+     "font": "head",
+     "size": 64,
+     "color": "$fg",
+     "box": {
+      "color": "$chip",
+      "radius": 16
+     },
+     "x": "14%",
+     "y": "12%",
+     "in": "drop",
+     "until": "6b",
+     "out": "fade"
+    },
+    {
+     "type": "text",
+     "text": "ПОСЛЕ",
+     "font": "head",
+     "size": 64,
+     "color": "#111111",
+     "box": {
+      "color": "$accent",
+      "radius": 16
+     },
+     "x": "80%",
+     "y": "12%",
+     "at": "3b",
+     "in": "drop"
+    },
+    {
+     "type": "text",
+     "text": "FPS в играх: 45 → 144",
+     "font": "head",
+     "size": 64,
+     "color": "$fg",
+     "box": {
+      "color": "$chip",
+      "radius": 20
+     },
+     "y": "72%",
+     "at": "5b",
+     "in": "rise"
+    }
+   ]
+  },
+  {
+   "id": "total",
+   "dur": "6b",
+   "bg": "$bg",
+   "transition": {
+    "type": "whip-left",
+    "dur": 0.35
+   },
+   "layers": [
+    {
+     "type": "text",
+     "text": "x3",
+     "font": "head",
+     "size": 360,
+     "color": "$accent",
+     "y": "40%",
+     "in": "stamp",
+     "loop": "beat"
+    },
+    {
+     "type": "text",
+     "text": "быстрее, чем было",
+     "font": "body",
+     "size": 66,
+     "color": "$fg",
+     "y": "53%",
+     "at": "1b",
+     "in": "rise"
+    },
+    {
+     "type": "text",
+     "text": "Апгрейд под ваш бюджет\nпишите в Direct",
+     "font": "body",
+     "size": 46,
+     "color": "#BBBBBB",
+     "max_w": "72%",
+     "y": "62%",
+     "at": "2b",
+     "in": "fade"
+    }
+   ]
+  }
+ ]
+}

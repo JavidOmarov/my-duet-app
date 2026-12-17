@@ -1,0 +1,259 @@
+{
+ "meta": {
+  "look": "Монтаж из своих фото и видео: медленный наезд на каждый кадр, мягкие переходы в такт, субтитры-караоке снизу, тёплая цветокоррекция",
+  "good_for": "влог, отзыв, история клиента, обзор магазина, бэкстейдж, «один день»",
+  "signature": "src своих фото/клипов в фонах сцен, kenburns, subtitles reveal karaoke, переходы fade / slide / zoom по долям"
+ },
+ "canvas": {
+  "w": 1080,
+  "h": 1920,
+  "fps": 30,
+  "lang": "ru"
+ },
+ "vars": {
+  "fg": "#FFFFFF",
+  "accent": "#FFC94D",
+  "shade": "#00000066"
+ },
+ "fonts": {
+  "cap": "black",
+  "small": "bold"
+ },
+ "bpm": 96,
+ "audio": {
+  "generate": {
+   "chords": [
+    "C",
+    "G",
+    "Am",
+    "F"
+   ]
+  }
+ },
+ "effects": {
+  "grade": {
+   "contrast": 1.06,
+   "saturation": 1.1,
+   "tint": "#FF9A3C22"
+  },
+  "vignette": 0.35,
+  "grain": 0.04
+ },
+ "scenes": [
+  {
+   "id": "open",
+   "dur": "6b",
+   "bg": {
+    "type": "video",
+    "src": "assets/samples/clip1.mp4",
+    "kenburns": {
+     "zoom": [
+      1.0,
+      1.08
+     ]
+    }
+   },
+   "layers": [
+    {
+     "type": "text",
+     "text": "Один день\nв нашем магазине",
+     "font": "cap",
+     "size": 104,
+     "color": "$fg",
+     "shadow": {
+      "blur": 18,
+      "dy": 6,
+      "color": "#000000AA"
+     },
+     "y": "42%",
+     "reveal": "words",
+     "unit_fx": "rise",
+     "stagger": 0.18
+    }
+   ]
+  },
+  {
+   "id": "p1",
+   "dur": "4b",
+   "bg": {
+    "type": "image",
+    "src": "assets/samples/photo1.jpg",
+    "kenburns": {
+     "zoom": [
+      1.12,
+      1.0
+     ],
+     "pan": [
+      [
+       -30,
+       0
+      ],
+      [
+       30,
+       0
+      ]
+     ]
+    }
+   },
+   "transition": {
+    "type": "fade",
+    "dur": "1b"
+   },
+   "layers": [
+    {
+     "type": "text",
+     "text": "Утро начинается с кофе и сборки",
+     "font": "cap",
+     "size": 66,
+     "color": "$fg",
+     "dim_color": "#FFFFFF99",
+     "hl_color": "$accent",
+     "max_w": "72%",
+     "y": "70%",
+     "box": {
+      "color": "$shade",
+      "radius": 22
+     },
+     "reveal": "karaoke",
+     "word_dur": 0.3
+    }
+   ]
+  },
+  {
+   "id": "p2",
+   "dur": "4b",
+   "bg": {
+    "type": "image",
+    "src": "assets/samples/photo3.jpg",
+    "kenburns": {
+     "zoom": [
+      1.0,
+      1.14
+     ],
+     "focus": [
+      0.5,
+      0.4
+     ]
+    }
+   },
+   "transition": {
+    "type": "slide-left",
+    "dur": "0.5b",
+    "ease": "inOutExpo"
+   },
+   "layers": [
+    {
+     "type": "text",
+     "text": "Каждый ПК проверяем по 24 часа",
+     "font": "cap",
+     "size": 66,
+     "color": "$fg",
+     "dim_color": "#FFFFFF99",
+     "hl_color": "$accent",
+     "max_w": "72%",
+     "y": "70%",
+     "box": {
+      "color": "$shade",
+      "radius": 22
+     },
+     "reveal": "karaoke",
+     "word_dur": 0.3
+    }
+   ]
+  },
+  {
+   "id": "p3",
+   "dur": "4b",
+   "bg": {
+    "type": "image",
+    "src": "assets/samples/photo2.jpg",
+    "kenburns": {
+     "zoom": [
+      1.15,
+      1.02
+     ]
+    }
+   },
+   "transition": {
+    "type": "zoom",
+    "dur": "0.5b"
+   },
+   "layers": [
+    {
+     "type": "image",
+     "src": "assets/samples/product.jpg",
+     "w": 520,
+     "h": 520,
+     "radius": 32,
+     "border": {
+      "w": 10,
+      "color": "#FFFFFF"
+     },
+     "rotate": -5,
+     "y": "40%",
+     "in": {
+      "fx": "drop",
+      "dur": 0.6,
+      "ease": "outBack"
+     },
+     "shadow": {
+      "blur": 30,
+      "dy": 24
+     }
+    },
+    {
+     "type": "text",
+     "text": "И отдаём довольным клиентам",
+     "font": "cap",
+     "size": 66,
+     "color": "$fg",
+     "dim_color": "#FFFFFF99",
+     "hl_color": "$accent",
+     "max_w": "88%",
+     "y": "70%",
+     "box": {
+      "color": "$shade",
+      "radius": 22
+     },
+     "reveal": "karaoke",
+     "word_dur": 0.3
+    }
+   ]
+  },
+  {
+   "id": "end",
+   "dur": "6b",
+   "bg": {
+    "type": "video",
+    "src": "assets/samples/clip1.mp4",
+    "start": 1.0,
+    "overlay": "#000000AA"
+   },
+   "transition": {
+    "type": "fade-black",
+    "dur": "1b"
+   },
+   "layers": [
+    {
+     "type": "text",
+     "text": "Заходи в гости",
+     "font": "cap",
+     "size": 110,
+     "color": "$fg",
+     "y": "44%",
+     "in": "blur"
+    },
+    {
+     "type": "text",
+     "text": "адрес в профиле",
+     "font": "small",
+     "size": 54,
+     "color": "$accent",
+     "y": "52%",
+     "at": "1b",
+     "in": "rise"
+    }
+   ]
+  }
+ ]
+}

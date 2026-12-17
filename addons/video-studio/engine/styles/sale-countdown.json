@@ -1,0 +1,286 @@
+{
+ "meta": {
+  "look": "Кричащая распродажа: косые полосы бегут по фону, скидка растёт счётчиком, старая цена зачёркивается, камера трясётся в такт, вспышки",
+  "good_for": "скидки, Black Friday, акция до даты, ограниченное предложение",
+  "signature": "красный + жёлтый, большой счётчик процентов, зачёркнутая цена, таймер, переходы flash и zoom, beat_zoom"
+ },
+ "canvas": {
+  "w": 1080,
+  "h": 1920,
+  "fps": 30,
+  "lang": "ru"
+ },
+ "vars": {
+  "bg": "#E10600",
+  "bg2": "#B00000",
+  "fg": "#FFFFFF",
+  "accent": "#FFE14D",
+  "ink": "#1A0000"
+ },
+ "fonts": {
+  "head": "black",
+  "body": "bold"
+ },
+ "bpm": 140,
+ "audio": {
+  "generate": {
+   "chords": [
+    "Em",
+    "C",
+    "D",
+    "B"
+   ]
+  }
+ },
+ "effects": {
+  "beat_zoom": 0.02,
+  "grain": 0.03
+ },
+ "scenes": [
+  {
+   "id": "hook",
+   "dur": "6b",
+   "bg": {
+    "type": "pattern",
+    "kind": "diagonal",
+    "bg": "$bg",
+    "color": "$bg2",
+    "size": 120,
+    "line": 40,
+    "move": [
+     160,
+     0
+    ]
+   },
+   "camera": {
+    "shake": 4
+   },
+   "layers": [
+    {
+     "type": "text",
+     "text": "ТОЛЬКО",
+     "font": "head",
+     "size": 120,
+     "color": "$fg",
+     "y": "32%",
+     "in": "drop"
+    },
+    {
+     "type": "text",
+     "text": "3 ДНЯ",
+     "font": "head",
+     "size": 250,
+     "color": "$accent",
+     "y": "44.5%",
+     "at": "1b",
+     "in": "stamp",
+     "stroke": {
+      "w": 10,
+      "color": "$ink"
+     },
+     "rotate": -4,
+     "loop": "beat"
+    },
+    {
+     "type": "text",
+     "text": "распродажа ноутбуков",
+     "font": "body",
+     "size": 62,
+     "color": "$fg",
+     "box": {
+      "color": "$ink",
+      "radius": 14
+     },
+     "y": "58%",
+     "at": "3b",
+     "in": "pop"
+    }
+   ]
+  },
+  {
+   "id": "discount",
+   "dur": "8b",
+   "bg": {
+    "type": "radial",
+    "colors": [
+     "#FF3B30",
+     "$bg2"
+    ]
+   },
+   "transition": {
+    "type": "flash",
+    "dur": 0.2
+   },
+   "camera": {
+    "beat_zoom": 0.03
+   },
+   "layers": [
+    {
+     "type": "text",
+     "text": "СКИДКА ДО",
+     "font": "head",
+     "size": 90,
+     "color": "$fg",
+     "y": "30%",
+     "in": "rise"
+    },
+    {
+     "type": "text",
+     "text": "0",
+     "count": {
+      "from": 0,
+      "to": 40,
+      "dur": "3b",
+      "ease": "outExpo",
+      "prefix": "−",
+      "suffix": "%"
+     },
+     "font": "head",
+     "size": 280,
+     "color": "$accent",
+     "stroke": {
+      "w": 12,
+      "color": "$ink"
+     },
+     "y": "43%",
+     "in": "zoom-in"
+    },
+    {
+     "type": "text",
+     "text": "2 499 ₼",
+     "font": "head",
+     "size": 96,
+     "color": "#FFFFFFAA",
+     "y": "57%",
+     "at": "3b",
+     "in": "fade"
+    },
+    {
+     "type": "shape",
+     "shape": "line",
+     "x": "28%",
+     "y": "57.5%",
+     "x2": "72%",
+     "y2": "56.5%",
+     "width": 12,
+     "color": "$accent",
+     "at": "4b",
+     "keys": [
+      {
+       "t": "4b",
+       "progress": 0
+      },
+      {
+       "t": "4.6b",
+       "progress": 1,
+       "ease": "outExpo"
+      }
+     ]
+    },
+    {
+     "type": "text",
+     "text": "1 499 ₼",
+     "font": "head",
+     "size": 150,
+     "color": "$fg",
+     "box": {
+      "color": "$ink",
+      "radius": 24
+     },
+     "y": "66%",
+     "at": "5b",
+     "in": "stamp",
+     "rotate": 3
+    }
+   ]
+  },
+  {
+   "id": "cta",
+   "dur": "6b",
+   "bg": {
+    "type": "pattern",
+    "kind": "stripes",
+    "bg": "$accent",
+    "color": "#FFD000",
+    "size": 100,
+    "line": 50,
+    "move": [
+     0,
+     120
+    ]
+   },
+   "transition": {
+    "type": "zoom",
+    "dur": 0.3
+   },
+   "layers": [
+    {
+     "type": "custom",
+     "plugin": "confetti",
+     "at": "1b",
+     "params": {
+      "count": 70,
+      "colors": [
+       "$bg",
+       "$ink",
+       "#FFFFFF"
+      ]
+     }
+    },
+    {
+     "type": "text",
+     "text": "УСПЕЙ",
+     "font": "head",
+     "size": 240,
+     "color": "$ink",
+     "y": "40%",
+     "in": "stamp",
+     "loop": {
+      "fx": "shake",
+      "amp": 4
+     }
+    },
+    {
+     "type": "text",
+     "text": "до 31 декабря",
+     "font": "head",
+     "size": 84,
+     "color": "$bg",
+     "y": "52%",
+     "at": "1b",
+     "in": "rise"
+    },
+    {
+     "type": "shape",
+     "shape": "pill",
+     "w": 700,
+     "h": 130,
+     "fill": "$ink",
+     "y": "64%",
+     "at": "2b",
+     "in": "pop",
+     "loop": {
+      "fx": "pulse",
+      "amp": 0.05,
+      "speed": 2.3
+     }
+    },
+    {
+     "type": "text",
+     "text": "ЗАБРАТЬ СКИДКУ",
+     "font": "head",
+     "size": 60,
+     "color": "$accent",
+     "y": "64%",
+     "at": "2b",
+     "in": "pop",
+     "loop": {
+      "fx": "pulse",
+      "amp": 0.05,
+      "speed": 2.3
+     }
+    }
+   ]
+  }
+ ]
+}

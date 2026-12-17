@@ -1,0 +1,409 @@
+{
+ "meta": {
+  "look": "Тёмный фон с мягким светом, товар крупно с тенью и медленным наездом, цена считается вверх, список плюсов, кнопка-призыв пульсирует",
+  "good_for": "товар, сборка ПК, новинка в магазине, цена и характеристики",
+  "signature": "одна картинка товара (assets/... или своя), плашка с ценой, 3 плюса, переходы zoom и slide"
+ },
+ "canvas": {
+  "w": 1080,
+  "h": 1920,
+  "fps": 30,
+  "lang": "ru"
+ },
+ "vars": {
+  "bg": "#0B0F1A",
+  "bg2": "#1B2A4A",
+  "fg": "#FFFFFF",
+  "muted": "#9AA6BF",
+  "accent": "#3DA9FC",
+  "price": "#FFD447"
+ },
+ "fonts": {
+  "head": "black",
+  "body": "bold",
+  "small": "mono-bold"
+ },
+ "bpm": 100,
+ "audio": {
+  "generate": {
+   "chords": [
+    "Dm",
+    "Bb",
+    "F",
+    "C"
+   ]
+  }
+ },
+ "effects": {
+  "vignette": 0.45,
+  "grain": 0.03
+ },
+ "scenes": [
+  {
+   "id": "reveal",
+   "dur": "6b",
+   "bg": {
+    "type": "radial",
+    "colors": [
+     "$bg2",
+     "$bg"
+    ],
+    "center": [
+     0.5,
+     0.42
+    ]
+   },
+   "camera": {
+    "zoom": [
+     1.0,
+     1.04
+    ],
+    "ease": "linear"
+   },
+   "layers": [
+    {
+     "type": "text",
+     "text": "НОВИНКА",
+     "font": "small",
+     "size": 40,
+     "color": "$accent",
+     "tracking": 14,
+     "y": "16%",
+     "in": {
+      "fx": "fade",
+      "dur": 0.6
+     }
+    },
+    {
+     "type": "image",
+     "src": "assets/samples/product.jpg",
+     "w": 760,
+     "h": 760,
+     "fit": "cover",
+     "radius": 48,
+     "shadow": {
+      "blur": 40,
+      "dy": 40,
+      "color": "#000000CC"
+     },
+     "y": "42%",
+     "in": {
+      "fx": "zoom-in",
+      "dur": 0.9,
+      "ease": "outExpo"
+     },
+     "loop": {
+      "fx": "float",
+      "amp": 10,
+      "speed": 0.4
+     },
+     "kenburns": {
+      "zoom": [
+       1.0,
+       1.12
+      ]
+     }
+    },
+    {
+     "type": "text",
+     "text": "Игровой ПК **Storm**",
+     "font": "head",
+     "size": 96,
+     "color": "$fg",
+     "hl_color": "$accent",
+     "y": "70%",
+     "at": "1b",
+     "in": "rise",
+     "max_w": "72%"
+    },
+    {
+     "type": "text",
+     "text": "RTX · Ryzen · 32 ГБ",
+     "font": "body",
+     "size": 48,
+     "color": "$muted",
+     "y": "77%",
+     "at": "2b",
+     "in": "rise"
+    }
+   ]
+  },
+  {
+   "id": "features",
+   "dur": "8b",
+   "bg": {
+    "type": "gradient",
+    "colors": [
+     "$bg",
+     "$bg2"
+    ],
+    "angle": 120,
+    "spin": 4
+   },
+   "transition": {
+    "type": "slide-left",
+    "dur": 0.45,
+    "ease": "inOutExpo"
+   },
+   "layers": [
+    {
+     "type": "text",
+     "text": "Почему он",
+     "font": "head",
+     "size": 110,
+     "color": "$fg",
+     "x": "8%",
+     "y": "26%",
+     "anchor": "left",
+     "in": "wipe-right"
+    },
+    {
+     "type": "shape",
+     "shape": "line",
+     "x": "8%",
+     "y": "32%",
+     "x2": "60%",
+     "y2": "32%",
+     "width": 8,
+     "color": "$accent",
+     "at": "0.5b",
+     "in": {
+      "fx": "none"
+     },
+     "keys": [
+      {
+       "t": "0.5b",
+       "progress": 0
+      },
+      {
+       "t": "1.5b",
+       "progress": 1,
+       "ease": "outExpo"
+      }
+     ]
+    },
+    {
+     "type": "group",
+     "x": "8%",
+     "y": "44%",
+     "at": "1.5b",
+     "layers": [
+      {
+       "type": "shape",
+       "shape": "circle",
+       "r": 20,
+       "fill": "$accent",
+       "x": 20,
+       "y": 0,
+       "in": "pop"
+      },
+      {
+       "type": "text",
+       "text": "Тянет игры в 2K на ультра",
+       "font": "body",
+       "size": 54,
+       "color": "$fg",
+       "x": 70,
+       "y": 0,
+       "anchor": "left",
+       "in": "slide-left"
+      }
+     ]
+    },
+    {
+     "type": "group",
+     "x": "8%",
+     "y": "54%",
+     "at": "2.5b",
+     "layers": [
+      {
+       "type": "shape",
+       "shape": "circle",
+       "r": 20,
+       "fill": "$accent",
+       "x": 20,
+       "y": 0,
+       "in": "pop"
+      },
+      {
+       "type": "text",
+       "text": "Тихий: 32 дБ под нагрузкой",
+       "font": "body",
+       "size": 54,
+       "color": "$fg",
+       "x": 70,
+       "y": 0,
+       "anchor": "left",
+       "in": "slide-left"
+      }
+     ]
+    },
+    {
+     "type": "group",
+     "x": "8%",
+     "y": "64%",
+     "at": "3.5b",
+     "layers": [
+      {
+       "type": "shape",
+       "shape": "circle",
+       "r": 20,
+       "fill": "$accent",
+       "x": 20,
+       "y": 0,
+       "in": "pop"
+      },
+      {
+       "type": "text",
+       "text": "Гарантия 3 года",
+       "font": "body",
+       "size": 54,
+       "color": "$fg",
+       "x": 70,
+       "y": 0,
+       "anchor": "left",
+       "in": "slide-left"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "price",
+   "dur": "6b",
+   "bg": {
+    "type": "radial",
+    "colors": [
+     "#22385F",
+     "$bg"
+    ],
+    "center": [
+     0.5,
+     0.45
+    ]
+   },
+   "transition": {
+    "type": "zoom",
+    "dur": 0.4
+   },
+   "camera": {
+    "beat_zoom": 0.02
+   },
+   "layers": [
+    {
+     "type": "text",
+     "text": "ЦЕНА",
+     "font": "small",
+     "size": 44,
+     "color": "$muted",
+     "tracking": 16,
+     "y": "33%",
+     "in": "fade"
+    },
+    {
+     "type": "text",
+     "text": "0",
+     "count": {
+      "from": 1200,
+      "to": 1899,
+      "dur": 1.4,
+      "suffix": " ₼",
+      "thousands": " "
+     },
+     "font": "head",
+     "size": 190,
+     "color": "$price",
+     "y": "44%",
+     "in": "pop"
+    },
+    {
+     "type": "shape",
+     "shape": "pill",
+     "w": 560,
+     "h": 96,
+     "fill": "#FFFFFF1F",
+     "y": "56%",
+     "at": "2b",
+     "in": "fade"
+    },
+    {
+     "type": "text",
+     "text": "в рассрочку от 159 ₼/мес",
+     "font": "body",
+     "size": 42,
+     "color": "$fg",
+     "y": "56%",
+     "at": "2b",
+     "in": "fade"
+    }
+   ]
+  },
+  {
+   "id": "cta",
+   "dur": "6b",
+   "bg": {
+    "type": "color",
+    "color": "$bg"
+   },
+   "transition": {
+    "type": "fade",
+    "dur": 0.4
+   },
+   "layers": [
+    {
+     "type": "image",
+     "src": "assets/samples/product.jpg",
+     "w": 420,
+     "h": 420,
+     "radius": 210,
+     "y": "33%",
+     "in": "zoom-in",
+     "border": {
+      "w": 8,
+      "color": "$accent"
+     }
+    },
+    {
+     "type": "text",
+     "text": "Собери свой",
+     "font": "head",
+     "size": 110,
+     "color": "$fg",
+     "y": "54%",
+     "at": "0.5b",
+     "in": "rise"
+    },
+    {
+     "type": "shape",
+     "shape": "pill",
+     "w": 640,
+     "h": 130,
+     "fill": "$accent",
+     "y": "65%",
+     "at": "1.5b",
+     "in": "pop",
+     "loop": {
+      "fx": "pulse",
+      "amp": 0.04,
+      "speed": 1.6
+     }
+    },
+    {
+     "type": "text",
+     "text": "НАПИСАТЬ В DIRECT",
+     "font": "head",
+     "size": 52,
+     "color": "#06121F",
+     "y": "65%",
+     "at": "1.5b",
+     "in": "pop",
+     "loop": {
+      "fx": "pulse",
+      "amp": 0.04,
+      "speed": 1.6
+     }
+    }
+   ]
+  }
+ ]
+}

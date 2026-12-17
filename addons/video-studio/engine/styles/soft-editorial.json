@@ -1,0 +1,61 @@
+{
+ "meta": {
+  "look": "Спокойный журнальный стиль: кремовая бумага, тонкий шрифт с засечками, буквы проявляются из размытия, тонкие линии рисуются, плавные затухания",
+  "good_for": "экспертный совет, цитата, личный бренд, красота, интерьер, курс",
+  "signature": "формат 4:5, serif + маленький mono, много воздуха, зерно, переходы fade и blur, без резких движений"
+ },
+ "canvas": {"w": 1080, "h": 1350, "fps": 30, "lang": "ru", "margin": 110},
+ "vars": {"bg": "#F2EBDF", "ink": "#2A2320", "muted": "#8C7F73", "accent": "#B4553C"},
+ "fonts": {"head": "serif", "head-b": "serif-bold", "small": "mono"},
+ "bpm": 84,
+ "audio": {"generate": {"chords": ["Cmaj7", "Am7", "Fmaj7", "G"]}},
+ "effects": {"grain": 0.07, "vignette": 0.18},
+ "scenes": [
+  {
+   "id": "title",
+   "dur": "6b",
+   "bg": "$bg",
+   "camera": {"zoom": [1.0, 1.03], "ease": "linear"},
+   "layers": [
+    {"type": "text", "text": "№ 07 — ЗАМЕТКИ", "font": "small", "size": 30, "color": "$muted", "tracking": 8, "x": "10%", "y": "14%", "anchor": "left", "in": {"fx": "fade", "dur": 1.0}},
+    {"type": "shape", "shape": "line", "x": "10%", "y": "18%", "x2": "90%", "y2": "18%", "width": 2, "color": "$ink", "keys": [{"t": 0, "progress": 0}, {"t": "2b", "progress": 1, "ease": "inOutExpo"}]},
+    {"type": "text", "text": "Три вещи,\nкоторые я поняла\nза **10 лет**", "font": "head", "size": 84, "max_w": "86%", "color": "$ink", "hl_color": "$accent", "line_h": 1.08, "align": "left", "x": "10%", "y": "44%", "anchor": "left", "at": "1b", "reveal": "lines", "unit_fx": "blur", "stagger": 0.35, "unit_dur": 0.9},
+    {"type": "text", "text": "листай →", "font": "small", "size": 28, "color": "$muted", "x": "90%", "y": "84%", "anchor": "right", "at": "4b", "in": "fade", "loop": {"fx": "drift", "amp": 8, "speed": 0.6}}
+   ]
+  },
+  {
+   "id": "one",
+   "dur": "7b",
+   "bg": "$bg",
+   "transition": {"type": "blur", "dur": 0.7},
+   "layers": [
+    {"type": "text", "text": "01", "font": "head", "size": 300, "color": "$accent", "opacity": 0.9, "x": "10%", "y": "28%", "anchor": "left", "in": {"fx": "blur", "dur": 1.0}},
+    {"type": "text", "text": "Красота — это **система**, а не случай.", "font": "head", "size": 70, "color": "$ink", "hl_color": "$accent", "align": "left", "max_w": "80%", "x": "10%", "y": "55%", "anchor": "left", "at": "1b", "reveal": "words", "unit_fx": "fade", "stagger": 0.12, "unit_dur": 0.6},
+    {"type": "text", "text": "Маленький ритуал каждый день важнее одного большого похода в салон.", "font": "small", "size": 34, "color": "$muted", "align": "left", "max_w": "80%", "line_h": 1.35, "x": "10%", "y": "72%", "anchor": "left", "at": "3b", "in": {"fx": "rise", "dist": 20, "dur": 0.9}}
+   ]
+  },
+  {
+   "id": "quote",
+   "dur": "7b",
+   "bg": {"type": "color", "color": "#E7DCCB"},
+   "transition": {"type": "fade", "dur": 0.8},
+   "layers": [
+    {"type": "shape", "shape": "rect", "w": "80%", "h": "62%", "fill": "#00000000", "stroke": {"w": 2, "color": "$ink"}, "in": {"fx": "fade", "dur": 1.0}},
+    {"type": "text", "text": "«", "font": "head-b", "size": 220, "color": "$accent", "y": "30%", "in": {"fx": "drop", "dur": 0.8, "ease": "outBack"}},
+    {"type": "text", "text": "Не спешите.\nХороший результат\nвсегда тихий.", "font": "head", "size": 76, "color": "$ink", "line_h": 1.15, "y": "52%", "at": "1b", "reveal": "letters", "unit_fx": "fade", "stagger": 0.025, "unit_dur": 0.5}
+   ]
+  },
+  {
+   "id": "end",
+   "dur": "6b",
+   "bg": "$bg",
+   "transition": {"type": "iris", "dur": 0.9},
+   "layers": [
+    {"type": "shape", "shape": "circle", "r": 140, "fill": "$accent", "y": "38%", "in": {"fx": "zoom-in", "dur": 1.0, "ease": "outExpo"}, "loop": {"fx": "breathe", "amp": 0.03, "speed": 0.5}},
+    {"type": "text", "text": "S", "font": "head-b", "size": 170, "color": "$bg", "y": "38%", "in": {"fx": "fade", "dur": 1.0}},
+    {"type": "text", "text": "Сохраните, чтобы не потерять", "font": "head", "size": 58, "color": "$ink", "y": "62%", "at": "1b", "in": {"fx": "blur", "dur": 0.9}},
+    {"type": "text", "text": "@your.studio", "font": "small", "size": 32, "color": "$muted", "y": "70%", "at": "2b", "in": "fade"}
+   ]
+  }
+ ]
+}
