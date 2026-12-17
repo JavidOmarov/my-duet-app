@@ -12,12 +12,23 @@ args = sys.argv[1:]
 if args == ["--version"]:
     print("2.1.400 (Claude Code) — fake")
     sys.exit(0)
+if args[:2] == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "loginExpiresAt": 1900000000000}))
+    sys.exit(0)
 prompt = sys.stdin.read()
 log = os.environ.get("FAKE_CLAUDE_LOG")
 if log:
     with open(log, "a", encoding="utf-8") as f:
         f.write(json.dumps({"args": args, "prompt": prompt, "cwd": os.getcwd(),
                             "has_api_key": "ANTHROPIC_API_KEY" in os.environ}, ensure_ascii=False) + "\n")
+
+
+if "--output-format" in args and args[args.index("--output-format") + 1] == "json":
+    # Режим сводки: один JSON с ответом, без инструментов.
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                      "result": "**Доброе утро**\nСводка от Claude Code. [плохая](https://evil.example/x)",
+                      "usage": {"input_tokens": 3000, "output_tokens": 200}, "total_cost_usd": 0.01}, ensure_ascii=False))
+    sys.exit(0)
 
 
 def out(ev):

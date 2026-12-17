@@ -50,7 +50,15 @@ env = dict(os.environ, DATA_DIR=str(TMP / "data"), MYDUET_DIR=str(TMP / "my-duet
            APP_PORT=str(APP_PORT), CLAUDE_CODE_ENABLED="true", CLAUDE_CODE_BIN=str(APP / "tests" / "fake_claude"),
            FAKE_CLAUDE_LOG=str(CLOG), ANTHROPIC_API_KEY="must-not-leak", APP_ENV_FILE=str(TMP / "none.env"),
            HERMES_CONFIG_DIR=str(HERMES_CFG), OPENROUTER_API_BASE=f"http://127.0.0.1:{MOCK_PORT}/or",
-           OPENROUTER_MANAGEMENT_KEY="or-mgmt-key", OPENROUTER_API_KEY="")
+           OPENROUTER_MANAGEMENT_KEY="or-mgmt-key", OPENROUTER_API_KEY="",
+           # Утренняя сводка: календарь и реклама — поддельные, почта не подключена.
+           BRIEF_AFTER_HOUR="0", BRIEF_NAME="", GMAIL_ADDRESS="", GMAIL_APP_PASSWORD="",
+           GOOGLE_CALENDAR_ICS=f"http://127.0.0.1:{MOCK_PORT}/cal.ics", META_ACCESS_TOKEN="meta-test",
+           META_API_BASE=f"http://127.0.0.1:{MOCK_PORT}/graph", META_AD_ACCOUNT_IDS="")
+(TMP / "my-duet" / "memory").mkdir(parents=True, exist_ok=True)
+(TMP / "my-duet" / "memory" / "tasks.md").write_text(
+    "# Задачи\n\n## T-001 Упаковать профиль\n- статус: в работе\n- чья: моя\n- следующий шаг: сделать обложку\n- срок: 2026-12-20\n\n"
+    "## T-002 Старая задача\n- статус: готово\n", encoding="utf-8")
 mock = subprocess.Popen([PY, str(APP / "tests" / "mock_hermes.py"), str(MOCK_PORT)])
 app = subprocess.Popen([PY, "-m", "server"], cwd=APP, env=env)
 try:
@@ -76,6 +84,51 @@ try:
     check("список моделей: Hermes по умолчанию первым + модели из engine.yaml", ids[0] == "" and len(ids) > 5, ids[:5])
     cc = [e for e in b["engines"] if e.get("provider") == "claude-code"]
     check("Claude Code в списке и доступен админу", cc and all(e.get("available", True) for e in cc), cc)
+
+    # --- утренняя сводка: сама при запуске
+    bs = {}
+    for _ in range(80):
+        bs = c.get("/api/brief").json()
+        if bs.get("today_chat_id") and not bs.get("running"):
+            break
+        time.sleep(0.25)
+    check("сводка: собрана сама при запуске", bs.get("today_chat_id") and not bs.get("seen"), bs)
+    src = bs.get("sources") or {}
+    check("сводка: календарь, реклама и задачи прочитаны, почта не подключена",
+          src.get("calendar", {}).get("ok") and src["calendar"]["count"] >= 2 and src.get("meta", {}).get("ok") and src["meta"]["count"] == 2
+          and src.get("memory", {}).get("count") == 1 and not src.get("mail", {}).get("configured"), src)
+    orq = [x["or_chat"] for x in httpx.get(f"http://127.0.0.1:{MOCK_PORT}/_log").json() if "or_chat" in x]
+    pr_ = json.dumps(orq[-1], ensure_ascii=False) if orq else ""
+    check("сводка: один запрос к модели, без инструментов, с данными", len(orq) == 1 and "tools" not in orq[0]
+          and "T-001" in pr_ and "Ежедневная планёрка" in pr_ and "Созвон с клиентом" in pr_ and "льготн" in pr_ and "T-002" not in pr_, pr_[:400])
+    bchat = c.get(f"/api/chats/{bs['today_chat_id']}").json()
+    btxt = bchat["messages"][-1]["content"] if bchat.get("messages") else ""
+    check("сводка: ссылка на задачу и рекламный кабинет остались, чужие ссылки убраны",
+          "(#/tasks/T-001)" in btxt and "adsmanager.facebook.com" in btxt and "evil.example" not in btxt, btxt)
+    check("сводка: не в общем списке чатов, но находится поиском",
+          all(x["id"] != bs["today_chat_id"] for x in c.get("/api/chats").json())
+          and any(x["id"] == bs["today_chat_id"] for x in c.get("/api/chats", params={"q": "Упаковать"}).json()))
+    check("сводка: в истории раздела", any(h["id"] == bs["today_chat_id"] for h in bs.get("history", [])))
+    c.post("/api/brief/seen")
+    check("сводка: отмечена прочитанной", c.get("/api/brief").json()["seen"])
+    r = c.post(f"/api/chats/{bs['today_chat_id']}/send", json={"content": "", "retry": True})
+    n_before = len(c.get(f"/api/chats/{bs['today_chat_id']}").json()["messages"])
+    check("сводка: «ответить заново» её не удаляет", r.status_code == 400 and n_before == 1, (r.status_code, n_before))
+    httpx.post(f"http://127.0.0.1:{MOCK_PORT}/_or_fail", json={"on": True})
+    c.post("/api/brief/run")
+    for _ in range(80):
+        time.sleep(0.25)
+        bs2 = c.get("/api/brief").json()
+        if not bs2["running"] and len(c.get(f"/api/chats/{bs['today_chat_id']}").json()["messages"]) > 1:
+            break
+    httpx.post(f"http://127.0.0.1:{MOCK_PORT}/_or_fail", json={"on": False})
+    msgs = c.get(f"/api/chats/{bs['today_chat_id']}").json()["messages"]
+    check("сводка заново: OpenRouter исчерпан -> написал Claude Code, в тот же чат", len(msgs) == 2 and "Сводка от Claude Code" in msgs[-1]["content"]
+          and "evil.example" not in msgs[-1]["content"] and bs2["today_chat_id"] == bs["today_chat_id"], [m["content"][:120] for m in msgs])
+    chk = c.post("/api/brief/check").json()
+    check("сводка: проверка подключений", chk["calendar"]["ok"] and chk["meta"]["ok"] and not chk["mail"]["configured"] and "health" in chk, chk)
+    tk = c.get("/api/brief/tasks").json()
+    check("сводка: список задач из памяти", tk["found"] and [t["id"] for t in tk["tasks"]][:1] == ["T-001"], tk.get("tasks"))
 
     # --- проект и файлы
     p = c.post("/api/projects", json={"name": "Магазин", "description": "реклама", "instructions": "Отвечай коротко"}).json()
@@ -199,6 +252,7 @@ try:
     check("гостю Claude Code выключен", all(not e.get("available", True) for e in gb["engines"] if e["provider"] == "claude-code"))
     check("гость не видит чужие чаты", g.get(f"/api/chats/{chat['id']}").status_code == 404 and g.get("/api/chats").json() == [])
     check("гостю админка закрыта", g.get("/api/admin/status").status_code == 403)
+    check("гостю сводка закрыта", g.get("/api/brief").status_code == 403 and g.post("/api/brief/run").status_code == 403)
     check("гость не может выбрать Claude Code", g.post("/api/chats", json={"engine_id": ccid}).status_code == 400)
     gu = g.get("/api/usage", params={"period": "all", "everyone": "true"}).json()
     check("гость видит только свой расход и не видит лимит подписки", gu["models"] == [] and gu["claude_limits"] == [] and not gu["everyone"], gu)

@@ -11,12 +11,19 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import auth, config, db, engines, files, registry, usage
+from . import auth, brief, config, db, engines, files, registry, usage
 
 app = FastAPI(title="My Duet", docs_url=None, redoc_url=None, openapi_url=None)
 STATIC = config.APP_DIR / "static"
 SETUP_WARNING = auth.ensure_admin()
 RUNS: dict[str, dict] = {}  # chat_id -> {"task": Task, "queues": [Queue]}
+BG: set = set()  # фоновые задачи (утренняя сводка), чтобы их не собрал сборщик мусора
+
+
+@app.on_event("startup")
+async def _start_brief():
+    t = asyncio.create_task(brief.scheduler())
+    BG.add(t)
 
 
 @app.middleware("http")
@@ -313,6 +320,8 @@ async def list_chats(project_id: str | None = None, q: str | None = None, user=D
     if q:
         sql += " AND (c.title LIKE ? OR c.id IN (SELECT chat_id FROM messages WHERE content LIKE ?))"
         args += [f"%{q}%", f"%{q}%"]
+    else:
+        sql += " AND c.kind != 'brief'"  # сводки живут в разделе «Сводка», а не в списке чатов
     sql += " ORDER BY c.pinned DESC, c.updated_at DESC LIMIT 300"
     return db.q(sql, args)
 
@@ -613,11 +622,11 @@ async def send(cid: str, body: SendIn, user=Depends(auth.current_user)):
     if cid in RUNS:
         raise HTTPException(409, "В этом чате уже идёт ответ. Дождись или нажми «Стоп».")
     if body.retry:
-        last = db.q1("SELECT * FROM messages WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1", (cid,))
-        if last and last["role"] == "assistant":
-            db.ex("DELETE FROM messages WHERE id = ?", (last["id"],))
         if not db.q1("SELECT id FROM messages WHERE chat_id = ? AND role = 'user'", (cid,)):
             raise HTTPException(400, "Нечего повторять")
+        last = db.q1("SELECT * FROM messages WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1", (cid,))
+        if last and last["role"] == "assistant" and last["engine_id"] != "brief":
+            db.ex("DELETE FROM messages WHERE id = ?", (last["id"],))
         # Сессию Claude Code начинаем заново с полной перепиской, чтобы не было старого ответа.
         db.ex("UPDATE chats SET cc_session_id = '' WHERE id = ?", (cid,))
         chat = _chat(cid, user)
@@ -672,6 +681,46 @@ async def stop(cid: str, user=Depends(auth.current_user)):
     if run:
         run["task"].cancel()
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ утренняя сводка (только владелец)
+
+@app.get("/api/brief")
+async def brief_status(user=Depends(auth.admin_user)):
+    st = brief.status()
+    st["mine"] = (brief.owner() or {}).get("id") == user["id"]
+    st["history"] = brief.history(user)
+    return st
+
+
+@app.post("/api/brief/run")
+async def brief_run(user=Depends(auth.admin_user)):
+    if (brief.owner() or {}).get("id") != user["id"]:
+        raise HTTPException(403, "Сводка собирается для владельца (BRIEF_USER или первый админ).")
+    if not brief.STATE["running"]:
+        t = asyncio.create_task(brief.run(force=True))
+        BG.add(t)
+        t.add_done_callback(BG.discard)
+        await asyncio.sleep(0.05)
+    return brief.status()
+
+
+@app.post("/api/brief/seen")
+async def brief_seen(user=Depends(auth.admin_user)):
+    brief.mark_seen()
+    return {"ok": True}
+
+
+@app.post("/api/brief/check")
+async def brief_check(user=Depends(auth.admin_user)):
+    return await brief.check_sources()
+
+
+@app.get("/api/brief/tasks")
+async def brief_tasks(user=Depends(auth.admin_user)):
+    p = config.MYDUET_DIR / "memory" / "tasks.md"
+    text = p.read_text(encoding="utf-8-sig") if p.is_file() else ""
+    return {"file": str(p), "found": p.is_file(), "text": text, "tasks": brief.parse_tasks(text)}
 
 
 # ------------------------------------------------------------------ расход

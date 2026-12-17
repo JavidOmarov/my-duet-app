@@ -68,7 +68,10 @@
       const b = h("button", { class: "copy-code", onclick: () => { navigator.clipboard.writeText(pre.innerText.replace(/Копировать$/, "")); b.textContent = "Скопировано"; setTimeout(() => (b.textContent = "Копировать"), 1500); } }, "Копировать");
       pre.append(b);
     });
-    div.querySelectorAll("a").forEach((a) => { a.target = "_blank"; a.rel = "noopener noreferrer"; });
+    div.querySelectorAll("a").forEach((a) => {
+      if ((a.getAttribute("href") || "").startsWith("#/")) return; // ссылки внутри приложения (задачи, сводка)
+      a.target = "_blank"; a.rel = "noopener noreferrer";
+    });
     return div;
   }
 
@@ -111,6 +114,7 @@
       if (S.draft.engine === null) S.draft.engine = b.default_engine;
       await loadChats();
       route();
+      if (S.me.role === "admin") checkBrief();
     } catch (e) {
       if (e.message !== "Нужно войти") toast(e.message);
     }
@@ -141,6 +145,8 @@
     }
     if (a === "settings") return viewSettings();
     if (a === "usage") return viewUsage(b || "today");
+    if (a === "brief" && S.me.role === "admin") return viewBrief();
+    if (a === "tasks" && S.me.role === "admin") return viewTasks(b);
     return viewNew(b && a === "new" ? b : null);
   }
 
@@ -165,6 +171,7 @@
         h("button", { class: "icon-btn", title: "Свернуть", onclick: () => { S.collapsed = !S.collapsed; shellEl.classList.toggle("collapsed", S.collapsed); } }, "⟨")),
       h("div", { class: "side-nav" },
         h("button", { class: "nav-btn primary", onclick: () => { S.draft.project = null; go("#/"); } }, "+ Новый чат"),
+        S.me.role === "admin" ? nav("Сводка", "#/brief", "brief", "☀") : null,
         nav("Проекты", "#/projects", "projects", "▦"),
         nav("Расход", "#/usage", "usage", "◔"),
         S.me.role === "admin" ? nav("Агенты и админка", "#/admin", "admin", "⚙") : null),
@@ -380,7 +387,7 @@
           m.content ? h("div", { class: "bubble" }, m.content) : null,
           h("div", { class: "msg-actions" }, h("button", { onclick: () => { navigator.clipboard.writeText(m.content); toast("Скопировано"); } }, "Копировать")));
       }
-      const ag = agentById(m.agent_id), en = engineById(m.engine_id);
+      const ag = agentById(m.agent_id), en = m.engine_id === "brief" ? { label: "утренняя сводка" } : engineById(m.engine_id);
       const body = m.content ? md(m.content) : (m.status === "streaming" ? h("div", { class: "thinking" }, h("i"), h("i"), h("i")) : h("div", { class: "status-note" }, m.status === "stopped" ? "Остановлено" : "Пустой ответ"));
       const el = h("div", { class: "msg assistant", "data-id": m.id },
         h("div", { class: "who-line" }, h("img", { class: "dot", src: "/static/icon.svg", alt: "" }), (ag ? ag.title : m.agent_id), h("span", { class: "status-note" }, en ? "· " + en.label : "")),
@@ -389,7 +396,8 @@
         m.status === "stopped" ? h("div", { class: "status-note" }, "Ответ остановлен") : null,
         m.status !== "streaming" ? h("div", { class: "msg-actions" },
           h("button", { onclick: () => { navigator.clipboard.writeText(m.content); toast("Скопировано"); } }, "Копировать"),
-          isLast ? h("button", { onclick: () => sendMsg("", [], [], true) }, "Ответить заново") : null) : null);
+          isLast && m.engine_id === "brief" ? h("button", { onclick: () => runBrief() }, "Собрать сводку заново")
+            : isLast ? h("button", { onclick: () => sendMsg("", [], [], true) }, "Ответить заново") : null) : null);
       return el;
     }
 
@@ -585,6 +593,150 @@
     shell(main, "settings");
   }
 
+
+  // ------------------------------------------------------------ утренняя сводка
+  const onHome = () => !location.hash || location.hash === "#" || location.hash === "#/";
+
+  async function openTodayBrief(id) {
+    await api("/api/brief/seen", { method: "POST" }).catch(() => {});
+    if (S.brief) S.brief.seen = true;
+    go("#/chat/" + id);
+  }
+
+  // При запуске: если сводка за сегодня готова и не открыта — открыть; если собирается — подождать.
+  async function checkBrief(tries = 0, opened = false) {
+    let st;
+    try { st = await api("/api/brief"); } catch (e) { return; }
+    S.brief = st;
+    if (!st.enabled || !st.mine) return;
+    if (st.today_chat_id && !st.seen && !st.running) {
+      if (onHome() || opened || location.hash === "#/brief") return openTodayBrief(st.today_chat_id);
+      if (!tries) toast("Утренняя сводка готова: раздел «Сводка» слева", 4000);
+      return;
+    }
+    const waiting = st.running || (!st.today_chat_id && !st.error && new Date().getHours() >= st.after_hour);
+    if (waiting && tries < 75) {
+      if (!tries && onHome()) toast("Собираю утреннюю сводку…", 3000);
+      setTimeout(() => checkBrief(tries + 1, opened), 4000);
+    } else if (st.error && opened) toast("Сводка не собралась: " + st.error, 6000);
+  }
+
+  async function runBrief() {
+    try { await api("/api/brief/run", { method: "POST" }); } catch (e) { return toast(e.message); }
+    toast("Собираю сводку: почта, календарь, реклама, задачи…", 3500);
+    if (location.hash === "#/brief") viewBrief();
+    const wait = async (n) => {
+      let st; try { st = await api("/api/brief"); } catch (e) { return; }
+      S.brief = st;
+      if (st.running && n < 90) return setTimeout(() => wait(n + 1), 3000);
+      if (st.today_chat_id && !st.error) return openTodayBrief(st.today_chat_id);
+      toast("Сводка не собралась: " + (st.error || "неизвестная ошибка"), 6000);
+      if (location.hash === "#/brief") viewBrief();
+    };
+    setTimeout(() => wait(0), 2500);
+  }
+
+  const SETUP = {
+    mail: ["Почта Gmail", [
+      "Включи двухэтапную проверку в аккаунте Google, если её ещё нет (Аккаунт Google → Безопасность).",
+      "Открой страницу myaccount.google.com/apppasswords и создай пароль приложения с названием My Duet. Google покажет 16 букв.",
+      "В файле .env приложения впиши две строки: GMAIL_ADDRESS=твой адрес и GMAIL_APP_PASSWORD=эти 16 букв.",
+      "Закрой и снова открой My Duet. Почта открывается только для чтения: письма не помечаются прочитанными, ничего не отправляется.",
+    ], "Пароль приложения даёт доступ ко всей почте. Он хранится только в .env на этом компьютере и в GitHub не попадает. Удалить его можно на той же странице Google."],
+    calendar: ["Google Календарь", [
+      "Открой calendar.google.com → шестерёнка → Настройки → слева нажми на свой календарь.",
+      "В разделе «Интеграция календаря» скопируй «Секретный адрес в формате iCal».",
+      "Впиши в .env: GOOGLE_CALENDAR_ICS=этот адрес (несколько календарей — через запятую) и перезапусти My Duet.",
+    ], "Секретный адрес даёт только чтение календаря. Никому его не показывай; если утёк, в тех же настройках есть «Сбросить»."],
+    meta: ["Рекламные кабинеты Meta (по желанию)", [
+      "Без этого сводка всё равно видит письма Meta об отклонённой оплате и блокировках. Прямое подключение добавляет статус каждого кабинета и вчерашний расход.",
+      "business.facebook.com → Настройки компании → Пользователи → Системные пользователи → Добавить (роль «Сотрудник»).",
+      "У этого пользователя «Назначить ресурсы» → Рекламные аккаунты → отметь нужные, право на просмотр.",
+      "«Создать токен» → выбери своё приложение Meta (если нет — создай в developers.facebook.com, тип «Бизнес») → разрешение ads_read → срок «Никогда».",
+      "Впиши в .env: META_ACCESS_TOKEN=токен (по желанию META_AD_ACCOUNT_IDS=номера через запятую) и перезапусти My Duet.",
+    ], "Токен только читает рекламу. Хранится в .env на этом компьютере."],
+  };
+
+  async function viewBrief() {
+    S.current = null;
+    const content = h("div", {}, h("div", { class: "status-note" }, "Загружаю…"));
+    const main = h("main", { class: "main" }, topbar("Утренняя сводка", [h("button", { class: "btn primary small", onclick: runBrief }, "Сводка сейчас")]),
+      h("div", { class: "scroll" }, h("div", { class: "wrap page" }, content)));
+    shell(main, "brief");
+    let st;
+    try { st = await api("/api/brief"); } catch (e) { content.replaceChildren(h("div", { class: "notice bad" }, e.message)); return; }
+    S.brief = st;
+    const src = st.sources || {};
+    const badge = (key) => {
+      const cfg = key === "memory" ? true : st.configured[key];
+      const s = src[key];
+      if (!cfg) return h("span", { class: "badge" }, "не подключено");
+      if (!s) return h("span", { class: "badge" }, "ещё не проверялось");
+      return s.ok ? h("span", { class: "badge ok" }, "работает") : h("span", { class: "badge bad" }, "ошибка");
+    };
+    const row = (key, title, sub) => h("div", { class: "list-row" }, h("div", { class: "grow" }, h("b", {}, title),
+      h("div", { class: "sub" }, (src[key] && src[key].error) || sub)), badge(key));
+    const hl = src.health || {};
+    const healthRows = src.health ? [
+      h("div", { class: "list-row" }, h("div", { class: "grow" }, h("b", {}, "Hermes")), h("span", { class: "badge " + (hl.hermes && hl.hermes.ok ? "ok" : "bad") }, hl.hermes && hl.hermes.ok ? "работает" : "не отвечает")),
+      hl.claude_code && hl.claude_code.enabled ? h("div", { class: "list-row" }, h("div", { class: "grow" }, h("b", {}, "Вход в Claude Code"),
+        h("div", { class: "sub" }, hl.claude_code.error || (hl.claude_code.expires_in_days != null ? `истекает через ${hl.claude_code.expires_in_days} дн.` : ""))),
+        h("span", { class: "badge " + (hl.claude_code.logged_in ? "ok" : "bad") }, hl.claude_code.logged_in ? "есть" : "нет")) : null,
+      hl.openrouter_free ? h("div", { class: "list-row" }, h("div", { class: "grow" }, h("b", {}, "Бесплатные запросы OpenRouter")),
+        h("span", { class: "badge" }, `осталось ${hl.openrouter_free.remaining} из ${hl.openrouter_free.limit}`)) : null,
+    ] : [];
+    const check = h("button", { class: "btn small", onclick: async () => {
+      check.disabled = true; check.textContent = "Проверяю…";
+      try { await api("/api/brief/check", { method: "POST" }); } catch (e) { toast(e.message); }
+      viewBrief();
+    } }, "Проверить подключения");
+    const setup = Object.entries(SETUP).filter(([k]) => !st.configured[k] || (src[k] && !src[k].ok)).map(([k, [title, steps, note]]) =>
+      h("details", { class: "card", style: "margin-bottom:10px" }, h("summary", { style: "cursor:pointer;font-weight:600" }, "Как подключить: " + title),
+        h("ol", {}, steps.map((t) => h("li", { style: "margin:4px 0" }, t))), h("div", { class: "meta" }, note)));
+    content.replaceChildren(
+      h("h2", {}, "Утренняя сводка"),
+      h("p", { class: "lead" }, `Собирается сама при первом запуске My Duet за день (не раньше ${st.after_hour}:00): почта, календарь, реклама Meta, задачи из памяти и здоровье приложения. На одну сводку уходит один запрос к модели.`),
+      st.running ? h("div", { class: "notice" }, "Собираю сводку: " + (st.step || "…")) : null,
+      st.error ? h("div", { class: "notice bad" }, "Последняя сводка не собралась: " + st.error) : null,
+      st.write_error ? h("div", { class: "notice warn" }, "Модель не ответила, сегодняшняя сводка собрана по шаблону. Причина: " + st.write_error) : null,
+      h("div", { class: "btn-row", style: "margin-bottom:14px" },
+        st.today_chat_id ? h("button", { class: "btn primary", onclick: () => openTodayBrief(st.today_chat_id) }, "Открыть сегодняшнюю") : null, check),
+      h("h3", {}, "Источники"),
+      h("div", { class: "list", style: "margin-bottom:14px" },
+        row("mail", "Почта Gmail", "Письма за ночь без рекламы и соцсетей, только чтение"),
+        row("calendar", "Google Календарь", "Встречи сегодня и завтра до 12:00"),
+        row("meta", "Рекламные кабинеты Meta", "Статус оплаты и блокировки, вчерашний расход"),
+        row("memory", "Задачи и долги из памяти", "memory/tasks.md и open-loops.md"),
+        ...healthRows),
+      setup.length ? h("div", {}, ...setup, h("p", { class: "status-note" }, "Файл настроек: " + st.env_file + ". Модель для сводки: BRIEF_ENGINE (auto, openrouter, claude-code, template).")) : null,
+      h("h3", { style: "margin-top:18px" }, "Прошлые сводки"),
+      h("div", { class: "list" }, st.history.length ? st.history.map((c) => h("a", { class: "list-row", href: "#/chat/" + c.id, style: "text-decoration:none;color:inherit" },
+        h("div", { class: "grow" }, c.title, h("div", { class: "sub" }, fmtDate(c.updated_at)))))
+        : h("div", { class: "list-row" }, h("div", { class: "sub" }, "Сводок пока не было."))));
+  }
+
+  async function viewTasks(focus) {
+    S.current = null;
+    const content = h("div", {}, h("div", { class: "status-note" }, "Загружаю…"));
+    const main = h("main", { class: "main" }, topbar("Задачи"), h("div", { class: "scroll" }, h("div", { class: "wrap page" }, content)));
+    shell(main, "brief");
+    let t;
+    try { t = await api("/api/brief/tasks"); } catch (e) { content.replaceChildren(h("div", { class: "notice bad" }, e.message)); return; }
+    const tone = (st) => /нужен/i.test(st) ? "warn" : /заблок/i.test(st) ? "bad" : /готово/i.test(st) ? "ok" : "";
+    const cards = t.tasks.map((x) => h("div", { class: "card", id: "task-" + x.id, style: "margin-bottom:10px" + (x.id === focus ? ";border-color:var(--accent)" : "") },
+      h("div", { style: "display:flex;gap:8px;align-items:center;justify-content:space-between" }, h("h3", {}, x.id + " " + x.title), x.status ? h("span", { class: "badge " + tone(x.status) }, x.status) : null),
+      x.question ? h("div", { class: "meta" }, "Вопрос: " + x.question) : null,
+      x.next ? h("div", { class: "meta" }, "Следующий шаг: " + x.next) : null,
+      x.due ? h("div", { class: "meta" }, "Срок: " + x.due) : null,
+      x.whose ? h("div", { class: "meta" }, "Чья: " + x.whose) : null));
+    content.replaceChildren(
+      h("h2", {}, "Задачи"),
+      h("p", { class: "lead" }, "Доска задач из памяти агентов. Менять её можно словами в чате: «добавь задачу…», «T-012 готово»."),
+      !t.found ? h("div", { class: "notice warn" }, "Не нашёл файл " + t.file) : null,
+      ...(cards.length ? cards : [t.text.trim() ? md(t.text) : h("div", { class: "notice" }, "Задач пока нет.")]),
+      h("p", { class: "status-note" }, "Файл: " + t.file));
+    if (focus) document.getElementById("task-" + focus)?.scrollIntoView({ block: "center" });
+  }
 
   // ------------------------------------------------------------ расход
   const fmtTok = (n) => { n = +n || 0; return n >= 1e6 ? (n / 1e6).toFixed(2).replace(".", ",") + " млн" : n >= 1e4 ? Math.round(n / 1e3) + " тыс." : n.toLocaleString("ru-RU"); };

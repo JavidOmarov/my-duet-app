@@ -98,5 +98,78 @@ async def or_credits(req: Request):
     return {"data": {"total_credits": 20.0, "total_usage": 12.5}}
 
 
+# --- поддельный OpenRouter для утренней сводки: обычный (не потоковый) ответ
+OR_FAIL = {"on": False}
+
+
+@app.post("/or/chat/completions")
+async def or_chat(req: Request):
+    if req.headers.get("authorization") != f"Bearer {OR_KEY}":
+        return JSONResponse({"error": {"message": "bad key"}}, status_code=401)
+    body = await req.json()
+    LOG.append({"or_chat": body})
+    if OR_FAIL["on"]:
+        return JSONResponse({"error": {"message": "Rate limit exceeded: free-models-per-day"}}, status_code=429,
+                            headers={"X-RateLimit-Limit": "50", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1900000000000"})
+    text = ("**Админ, доброе утро**\nНиже то, на что я бы взглянул первым.\n\n"
+            "- **[T-001 Упаковать профиль](#/tasks/T-001)**\n  Профиль ещё не упакован.\n\n"
+            "**Важно:** Кабинет [Тестовый кабинет](https://adsmanager.facebook.com/adsmanager/manage/campaigns?act=111) в льготном периоде. "
+            "Подозрительная [ссылка](https://evil.example/login) и голая https://evil.example/pay")
+    return {"id": "x", "model": body.get("model"), "choices": [{"message": {"role": "assistant", "content": text}}],
+            "usage": {"prompt_tokens": 2500, "completion_tokens": 180, "cost": 0}}
+
+
+@app.post("/_or_fail")
+async def or_fail(req: Request):
+    OR_FAIL["on"] = (await req.json()).get("on", False)
+    return {"ok": True}
+
+
+# --- поддельный календарь (iCal) и Meta Marketing API
+ICS = """BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//test//EN
+BEGIN:VEVENT
+UID:1@test
+DTSTAMP:20260101T000000Z
+DTSTART:{start}
+DTEND:{end}
+SUMMARY:Созвон с клиентом салона
+END:VEVENT
+BEGIN:VEVENT
+UID:2@test
+DTSTAMP:20260101T000000Z
+DTSTART:20200101T090000Z
+DTEND:20200101T091500Z
+RRULE:FREQ=DAILY
+SUMMARY:Ежедневная планёрка
+END:VEVENT
+END:VCALENDAR
+"""
+
+
+@app.get("/cal.ics")
+async def cal():
+    import datetime as dt
+    from fastapi.responses import Response
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    s = (now + dt.timedelta(hours=1)).strftime("%Y%m%dT%H%M%SZ")
+    e = (now + dt.timedelta(hours=2)).strftime("%Y%m%dT%H%M%SZ")
+    return Response(ICS.replace("{start}", s).replace("{end}", e).replace("\n", "\r\n"), media_type="text/calendar")
+
+
+@app.get("/graph/v25.0/me/adaccounts")
+async def meta_accounts(req: Request):
+    if req.headers.get("authorization") != "Bearer meta-test":
+        return JSONResponse({"error": {"message": "Invalid OAuth access token.", "code": 190}}, status_code=400)
+    return {"data": [{"name": "Тестовый кабинет", "account_id": "111", "account_status": 9, "disable_reason": 0, "currency": "USD"},
+                     {"name": "Рабочий кабинет", "account_id": "222", "account_status": 1, "disable_reason": 0, "currency": "USD"}]}
+
+
+@app.get("/graph/v25.0/{act}/insights")
+async def meta_insights(act: str):
+    return {"data": [{"spend": "12.34"}]}
+
+
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=int(sys.argv[1]) if len(sys.argv) > 1 else 18642, log_level="warning")
