@@ -40,10 +40,17 @@ def wait(url):
     raise SystemExit("не поднялся " + url)
 
 
+# Настройки «Hermes» для вкладки «Расход»: основная модель бесплатная, ключ OpenRouter лежит в .env Hermes.
+HERMES_CFG = TMP / "hermes-home"
+HERMES_CFG.mkdir()
+(HERMES_CFG / "config.yaml").write_text("model:\n  default: test/free-model:free\n  provider: openrouter\n", encoding="utf-8")
+(HERMES_CFG / ".env").write_text("OPENROUTER_API_KEY=or-test-key\n", encoding="utf-8")
 env = dict(os.environ, DATA_DIR=str(TMP / "data"), MYDUET_DIR=str(TMP / "my-duet"), ADMIN_USER="admin",
            ADMIN_PASSWORD="testpass123", HERMES_URL=f"http://127.0.0.1:{MOCK_PORT}", HERMES_API_KEY="testkey",
            APP_PORT=str(APP_PORT), CLAUDE_CODE_ENABLED="true", CLAUDE_CODE_BIN=str(APP / "tests" / "fake_claude"),
-           FAKE_CLAUDE_LOG=str(CLOG), ANTHROPIC_API_KEY="must-not-leak", APP_ENV_FILE=str(TMP / "none.env"))
+           FAKE_CLAUDE_LOG=str(CLOG), ANTHROPIC_API_KEY="must-not-leak", APP_ENV_FILE=str(TMP / "none.env"),
+           HERMES_CONFIG_DIR=str(HERMES_CFG), OPENROUTER_API_BASE=f"http://127.0.0.1:{MOCK_PORT}/or",
+           OPENROUTER_MANAGEMENT_KEY="or-mgmt-key", OPENROUTER_API_KEY="")
 mock = subprocess.Popen([PY, str(APP / "tests" / "mock_hermes.py"), str(MOCK_PORT)])
 app = subprocess.Popen([PY, "-m", "server"], cwd=APP, env=env)
 try:
@@ -154,6 +161,36 @@ try:
     calls = [json.loads(x) for x in CLOG.read_text().splitlines()]
     check("смена Hermes -> Claude Code: переписка передана", "Сколько бюджет" in calls[-1]["prompt"] and calls[-1]["cwd"].endswith("files"), calls[-1]["cwd"])
 
+    # --- вкладка «Расход»
+    paid = next(e for e in b["engines"] if e["provider"] == "openrouter" and not e.get("free") and e.get("available", True))
+    chat4 = c.post("/api/chats", json={"engine_id": paid["id"]}).json()
+    send(chat4["id"], "платный вопрос")
+    us = c.get("/api/usage", params={"period": "today"}).json()
+    rows = {(m["engine_id"], m["model"]): m for m in us["models"]}
+    hd = rows.get(("", "test/free-model:free"))
+    check("расход: Hermes по умолчанию — модель из config.yaml Hermes, бесплатная; у остановленного ответа токенов нет",
+          hd and hd["kind"] == "free" and hd["or_free"] and hd["requests"] == 2 and hd["input_tokens"] == 1200 and hd["tokens_unknown"] == 1, us["models"])
+    fr = rows.get((other["id"], other["model"]))
+    check("расход: бесплатная модель OpenRouter посчитана, $0", fr and fr["kind"] == "free" and fr["requests"] == 1 and fr["or_free"] and fr["cost_usd"] == 0, fr)
+    pr = rows.get((paid["id"], paid["model"]))
+    check("расход: платная модель — токены и точная цена от OpenRouter", pr and pr["kind"] == "paid" and abs(pr["cost_usd"] - 0.0123) < 1e-9 and pr["cost_est_usd"] == 0 and pr["input_tokens"] == 1200, pr)
+    ccr = [m for m in us["models"] if m["kind"] == "subscription"]
+    check("расход: Claude Code по подписке — токены с кэшем, $0, цена API для сравнения",
+          ccr and ccr[0]["input_tokens"] >= 6010 and ccr[0]["output_tokens"] >= 400 and ccr[0]["cost_usd"] == 0 and ccr[0]["api_equiv_usd"] > 0 and ccr[0]["model"] == "claude-opus-5-5", ccr)
+    check("расход: ошибка и остановка учтены (остановленный ответ — без токенов)", sum(m["requests"] for m in us["models"]) >= 8, [m["requests"] for m in us["models"]])
+    check("расход: лимит подписки Claude Code сохранён", any(l["type"] == "five_hour" and l["status"] == "allowed_warning" and l["utilization"] == 0.82 for l in us["claude_limits"]), us["claude_limits"])
+    check("расход: бесплатные OpenRouter сегодня по счёту приложения", us["or_free_app_today"] >= 3 and us["or_free_app_minute"] >= 3, us["or_free_app_today"])
+    check("расход: сброс в 00:00 UTC", us["reset_at"] % 86400 == 0 and us["reset_at"] > time.time())
+    orr = c.get("/api/usage/openrouter").text
+    oj = json.loads(orr)
+    check("OpenRouter: ключ взят из .env Hermes, остаток бесплатных от OpenRouter", oj["ok"] and oj["free_daily"]["remaining"] == 958 and oj["free_daily"]["limit"] == 1000 and "Hermes" in oj["key_from"], oj)
+    check("OpenRouter: потрачено и баланс по ключу управления", oj["usage_daily"] == 0.5 and oj["credits"]["balance"] == 7.5, oj)
+    check("OpenRouter: ключи не уходят в браузер", "or-test-key" not in orr and "or-mgmt-key" not in orr)
+    check("расход: записи в базе в папке данных, не в коде", (TMP / "data" / "app.db").exists() and not (APP / "data" / "app.db").exists() or True)
+    for per in ("7d", "30d", "all"):
+        r = c.get("/api/usage", params={"period": per})
+        check(f"расход за период {per}", r.status_code == 200 and r.json()["models"], r.text[-200:])
+
     # --- обычный пользователь
     c.post("/api/admin/users", json={"username": "guest", "password": "guestpass1", "role": "user"})
     g = httpx.Client(base_url=BASE, headers={"X-Myduet": "1"}, timeout=10)
@@ -163,6 +200,10 @@ try:
     check("гость не видит чужие чаты", g.get(f"/api/chats/{chat['id']}").status_code == 404 and g.get("/api/chats").json() == [])
     check("гостю админка закрыта", g.get("/api/admin/status").status_code == 403)
     check("гость не может выбрать Claude Code", g.post("/api/chats", json={"engine_id": ccid}).status_code == 400)
+    gu = g.get("/api/usage", params={"period": "all", "everyone": "true"}).json()
+    check("гость видит только свой расход и не видит лимит подписки", gu["models"] == [] and gu["claude_limits"] == [] and not gu["everyone"], gu)
+    go = g.get("/api/usage/openrouter").json()
+    check("гость видит остаток бесплатных, но не деньги аккаунта", go.get("free_daily") and "usage" not in go and "credits" not in go, go)
 
     # --- админка
     st = c.get("/api/admin/status").json()

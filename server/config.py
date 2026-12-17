@@ -93,6 +93,17 @@ HERMES_PROVIDER_MAP = dict(
 # Куда «Отправить навыки в Hermes» копирует папку skills/. Пусто — кнопка выключена.
 HERMES_SKILLS_DIR = os.path.expandvars(os.path.expanduser(os.environ.get("HERMES_SKILLS_DIR", "").strip()))
 
+# Вкладка «Расход». Ключ OpenRouter нужен только чтобы спросить у OpenRouter счётчики: сколько бесплатных
+# запросов осталось сегодня и сколько потрачено денег. Пусто — приложение попробует взять OPENROUTER_API_KEY
+# из .env самого Hermes (только чтение). Ключ никуда, кроме openrouter.ai, не уходит и в браузер не попадает.
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_KEY_FROM_HERMES = _bool("OPENROUTER_KEY_FROM_HERMES", True)
+# Ключ управления (management key) OpenRouter — по желанию, только для остатка баланса на аккаунте.
+OPENROUTER_MANAGEMENT_KEY = os.environ.get("OPENROUTER_MANAGEMENT_KEY", "").strip()
+OPENROUTER_API_BASE = os.environ.get("OPENROUTER_API_BASE", "https://openrouter.ai/api/v1").rstrip("/")
+# Папка настроек Hermes (где config.yaml и .env). Пусто — ищем в %LOCALAPPDATA%\hermes и ~/.hermes.
+HERMES_CONFIG_DIR = os.path.expandvars(os.path.expanduser(os.environ.get("HERMES_CONFIG_DIR", "").strip()))
+
 # Claude Code по подписке. Работает только на том компьютере, где ты сам вошёл в Claude Code.
 CLAUDE_CODE_ENABLED = _bool("CLAUDE_CODE_ENABLED", False)
 CLAUDE_CODE_BIN = os.path.expandvars(os.environ.get("CLAUDE_CODE_BIN", "claude").strip() or "claude")

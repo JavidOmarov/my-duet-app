@@ -4,6 +4,9 @@
   {"type": "delta", "text": "..."}                    кусок ответа
   {"type": "tool", "name": "...", "detail": "..."}     ИИ запустил инструмент
   {"type": "session", "cc_session_id": "..."}          id сессии Claude Code для продолжения чата
+  {"type": "usage", "usage": {...}, "model": "..."}     токены (и цена у OpenRouter), если движок их прислал
+  {"type": "cc_rate_limit", "info": {...}}             состояние лимита подписки Claude Code
+  {"type": "rate_limited", "info": {...}}              отказ 429 с заголовками X-RateLimit-*
   {"type": "error", "message": "..."}
   {"type": "done"}
 """
@@ -64,9 +67,14 @@ async def hermes_stream(messages: list[dict], engine: dict | None, session_id: s
             async with client.stream("POST", url, json=body, headers=_hermes_headers(session_id, user)) as r:
                 if r.status_code != 200:
                     text = (await r.aread()).decode("utf-8", "replace")[:800]
+                    if r.status_code == 429:
+                        rl = {k: r.headers.get(h) for k, h in (("limit", "x-ratelimit-limit"), ("remaining", "x-ratelimit-remaining"),
+                                                                  ("reset", "x-ratelimit-reset"), ("retry_after", "retry-after"))}
+                        yield {"type": "rate_limited", "info": rl}
                     yield {"type": "error", "message": _http_error(r.status_code, text)}
                     return
                 event_name = ""
+                usage, model_seen = None, ""
                 async for line in r.aiter_lines():
                     if line.startswith("event:"):
                         event_name = line[6:].strip()
@@ -85,14 +93,25 @@ async def hermes_stream(messages: list[dict], engine: dict | None, session_id: s
                     if event_name == "hermes.tool.progress" or (isinstance(data, dict) and data.get("object") == "hermes.tool.progress"):
                         yield _tool_from_payload(data)
                         continue
+                    if isinstance(data, dict):
+                        # Токены: OpenAI-совместимый ответ кладёт usage в последний кусок (OpenRouter — вместе с cost).
+                        u = data.get("usage") or ((data.get("response") or {}).get("usage") if isinstance(data.get("response"), dict) else None)
+                        if isinstance(u, dict):
+                            usage = u
+                        if isinstance(data.get("model"), str) and data["model"] and data["model"] != "hermes-agent":
+                            model_seen = data["model"]
                     if isinstance(data, dict) and data.get("error"):
                         err = data["error"]
+                        if usage:
+                            yield {"type": "usage", "usage": usage, "model": model_seen}
                         yield {"type": "error", "message": err.get("message", str(err)) if isinstance(err, dict) else str(err)}
                         return
                     for ch in (data.get("choices") or []) if isinstance(data, dict) else []:
                         delta = ch.get("delta") or {}
                         if delta.get("content"):
                             yield {"type": "delta", "text": delta["content"]}
+                if usage or model_seen:
+                    yield {"type": "usage", "usage": usage, "model": model_seen}
     except httpx.ConnectError:
         yield {"type": "error", "message": f"Hermes не отвечает по адресу {config.HERMES_URL}. Запусти его командой «hermes gateway» и проверь API_SERVER_ENABLED=true в ~/.hermes/.env."}
         return
@@ -237,8 +256,14 @@ async def claude_stream(prompt: str, system_add: str, model: str, resume_id: str
                 for block in (ev.get("message") or {}).get("content") or []:
                     if block.get("type") == "tool_use":
                         yield {"type": "tool", "name": block.get("name", "инструмент"), "detail": _tool_detail(block.get("input"))}
+            elif t == "rate_limit_event" and isinstance(ev.get("rate_limit_info"), dict):
+                yield {"type": "cc_rate_limit", "info": ev["rate_limit_info"]}
             elif t == "result":
                 got_result = True
+                mu = ev.get("modelUsage") if isinstance(ev.get("modelUsage"), dict) else {}
+                main_model = max(mu, key=lambda k: (mu[k] or {}).get("outputTokens", 0) if isinstance(mu[k], dict) else 0) if mu else ""
+                yield {"type": "usage", "usage": ev.get("usage"), "model": main_model or model,
+                       "api_equiv_usd": ev.get("total_cost_usd"), "api_calls": ev.get("num_turns")}
                 if ev.get("session_id"):
                     yield {"type": "session", "cc_session_id": ev["session_id"]}
                 if ev.get("is_error") or (ev.get("subtype") and ev.get("subtype") != "success"):

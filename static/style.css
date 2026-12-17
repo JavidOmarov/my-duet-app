@@ -232,3 +232,24 @@ pre.log { background: var(--code-bg); border-radius: 10px; padding: 10px 12px; f
 .tools .tools-arrow { display: inline-block; transition: transform .15s; font-size: 11px; }
 .tools[open] .tools-arrow { transform: rotate(90deg); }
 .tools ol { max-height: 260px; overflow-y: auto; }
+
+/* ---------- расход ---------- */
+.usage-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
+.usage-card .meta { margin-top: 8px; line-height: 1.45; }
+.big-nums { display: flex; gap: 22px; flex-wrap: wrap; margin: 10px 0 8px; }
+.big-nums div { display: flex; flex-direction: column; }
+.big-nums b { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.big-nums small { font-size: 12px; color: var(--muted); }
+.meter { height: 8px; border-radius: 999px; background: var(--code-bg); overflow: hidden; }
+.meter span { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
+.meter.warn span { background: #c98a1d; }
+.meter.bad span { background: var(--danger); }
+.usage-all { margin-left: auto; display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); white-space: nowrap; padding: 0 6px; }
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }
+.usage-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.usage-table th, .usage-table td { text-align: left; padding: 9px 12px; border-top: 1px solid var(--line); vertical-align: top; }
+.usage-table thead th { border-top: 0; font-size: 12px; color: var(--muted); font-weight: 600; white-space: nowrap; }
+.usage-table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.usage-table td small { display: block; font-size: 12px; color: var(--muted); }
+.usage-table td small.bad { color: var(--danger); }
+.usage-table td .badge { display: inline-block; margin-top: 4px; }

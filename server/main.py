@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import auth, config, db, engines, files, registry
+from . import auth, config, db, engines, files, registry, usage
 
 app = FastAPI(title="My Duet", docs_url=None, redoc_url=None, openapi_url=None)
 STATIC = config.APP_DIR / "static"
@@ -566,6 +566,10 @@ async def _run_chat(chat: dict, user: dict, msg_id: str, run: dict) -> None:
         if status == "error" and error and error not in text:
             text = (text + "\n\n" if text else "") + f"⚠️ {error}"
         _save_msg(msg_id, text, tools, status)
+        try:
+            usage.record(user, chat, engine, status, run.get("usage"))
+        except Exception:  # учёт расхода не должен ломать ответ
+            pass
         db.ex("UPDATE chats SET updated_at = ? WHERE id = ?", (db.now(), chat["id"]))
         await _publish(run, {"type": "end", "status": status, "message_id": msg_id})
         RUNS.pop(chat["id"], None)
@@ -579,6 +583,16 @@ async def _handle(ev, run, chat, text, tools, status, error):
         tools.append({"name": ev.get("name", ""), "detail": ev.get("detail", ""), "at": time.time()})
     elif t == "session":
         db.ex("UPDATE chats SET cc_session_id = ? WHERE id = ?", (ev["cc_session_id"], chat["id"]))
+        return text, tools, status, error
+    elif t == "usage":
+        run["usage"] = ev
+        return text, tools, status, error
+    elif t == "cc_rate_limit":
+        info = ev.get("info") or {}
+        usage.kv_set("cc_rate_limit:" + str(info.get("rateLimitType") or "общий"), info)
+        return text, tools, status, error
+    elif t == "rate_limited":
+        usage.kv_set("or_429", dict(ev.get("info") or {}, engine_id=chat.get("engine_id", "")))
         return text, tools, status, error
     elif t == "error":
         status, error = "error", ev["message"]
@@ -658,6 +672,29 @@ async def stop(cid: str, user=Depends(auth.current_user)):
     if run:
         run["task"].cancel()
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ расход
+
+@app.get("/api/usage")
+async def usage_summary(period: str = "today", everyone: bool = False, user=Depends(auth.current_user)):
+    everyone = everyone and user["role"] == "admin"
+    out = usage.summary(user, period, everyone)
+    out["is_admin"] = user["role"] == "admin"
+    out["claude_code_enabled"] = config.CLAUDE_CODE_ENABLED and user["role"] == "admin"
+    if user["role"] != "admin":
+        out["claude_limits"] = []
+    return out
+
+
+@app.get("/api/usage/openrouter")
+async def usage_openrouter(refresh: bool = False, user=Depends(auth.current_user)):
+    st = await usage.openrouter_status(force=refresh)
+    if user["role"] != "admin":
+        # Гостю — только общий остаток бесплатных запросов, без денег аккаунта.
+        return {"has_key": st.get("has_key"), "ok": st.get("ok"), "free_daily": st.get("free_daily"),
+                "is_free_tier": st.get("is_free_tier")}
+    return st
 
 
 # ------------------------------------------------------------------ админка

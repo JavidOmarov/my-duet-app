@@ -35,4 +35,9 @@ out({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "
 text = f"Claude Code ответил. Продолжение: {'да' if resume else 'нет'}. Длина запроса: {len(prompt)}."
 for part in [text[:10], text[10:]]:
     out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": part}}, "parent_tool_use_id": None})
-out({"type": "result", "subtype": "success", "is_error": False, "result": text, "session_id": sid, "total_cost_usd": 0})
+out({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed_warning", "resetsAt": 1900000000000,
+                                                     "utilization": 0.82, "rateLimitType": "five_hour"}})
+out({"type": "result", "subtype": "success", "is_error": False, "result": text, "session_id": sid, "total_cost_usd": 0.05,
+     "num_turns": 2, "usage": {"input_tokens": 10, "cache_read_input_tokens": 5000, "cache_creation_input_tokens": 1000,
+                               "output_tokens": 400},
+     "modelUsage": {"claude-opus-5-5": {"inputTokens": 10, "outputTokens": 400, "costUSD": 0.05}}})

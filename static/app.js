@@ -140,6 +140,7 @@
       return viewAdmin(b || "tree");
     }
     if (a === "settings") return viewSettings();
+    if (a === "usage") return viewUsage(b || "today");
     return viewNew(b && a === "new" ? b : null);
   }
 
@@ -165,6 +166,7 @@
       h("div", { class: "side-nav" },
         h("button", { class: "nav-btn primary", onclick: () => { S.draft.project = null; go("#/"); } }, "+ Новый чат"),
         nav("Проекты", "#/projects", "projects", "▦"),
+        nav("Расход", "#/usage", "usage", "◔"),
         S.me.role === "admin" ? nav("Агенты и админка", "#/admin", "admin", "⚙") : null),
       h("div", { class: "side-search" }, search),
       h("div", { class: "side-label" }, "Недавние"),
@@ -581,6 +583,142 @@
         h("button", { class: "btn primary", onclick: async () => { try { await api("/api/me/password", { method: "POST", body: { old: old.value, new: nw.value } }); toast("Пароль сменён"); old.value = nw.value = ""; } catch (e) { toast(e.message); } } }, "Сменить")),
       h("div", { style: "margin-top:18px" }, h("button", { class: "btn", onclick: async () => { await api("/api/logout", { method: "POST" }); S.me = null; renderLogin(); } }, "Выйти")))));
     shell(main, "settings");
+  }
+
+
+  // ------------------------------------------------------------ расход
+  const fmtTok = (n) => { n = +n || 0; return n >= 1e6 ? (n / 1e6).toFixed(2).replace(".", ",") + " млн" : n >= 1e4 ? Math.round(n / 1e3) + " тыс." : n.toLocaleString("ru-RU"); };
+  const fmtUsd = (n) => { n = +n || 0; if (n === 0) return "$0"; if (n < 0.0001) return "<$0,0001"; return "$" + n.toFixed(n < 0.1 ? 4 : 2).replace(".", ","); };
+  const fmtTime = (sec) => new Date(sec * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  const fmtWhen = (sec) => { const d = new Date(sec * 1000); return d.toDateString() === new Date().toDateString() ? "сегодня в " + fmtTime(sec) : d.toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }); };
+  const KIND = { paid: ["платная", "warn"], free: ["бесплатная", "ok"], subscription: ["подписка", "ok"], unknown: ["не знаю", ""] };
+
+  function meter(used, limit) {
+    const pct = limit ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+    return h("div", { class: "meter" + (pct >= 90 ? " bad" : pct >= 70 ? " warn" : "") }, h("span", { style: `width:${pct}%` }));
+  }
+
+  async function viewUsage(period, refresh = false) {
+    S.current = null;
+    S.usageAll = S.usageAll ?? (S.me.role === "admin");
+    const periods = [["today", "Сегодня"], ["7d", "7 дней"], ["30d", "30 дней"], ["all", "Всё время"]];
+    const content = h("div", {}, h("div", { class: "status-note" }, "Считаю…"));
+    const allBox = S.me.role === "admin" ? h("label", { class: "usage-all" }, h("input", { type: "checkbox", checked: S.usageAll, onchange: (e) => { S.usageAll = e.target.checked; viewUsage(period); } }), "все пользователи") : null;
+    const main = h("main", { class: "main" }, topbar("Расход", [h("button", { class: "btn small", onclick: () => viewUsage(period, true) }, "Обновить")]),
+      h("div", { class: "scroll" }, h("div", { class: "wrap page", style: "max-width:1000px" },
+        h("h2", {}, "Расход"),
+        h("p", { class: "lead" }, "Сколько запросов, токенов и денег ушло на каждую модель. Сутки считаются по UTC, как у OpenRouter."),
+        h("div", { class: "tabs" }, periods.map(([k, t]) => h("button", { class: "tab" + (k === period ? " active" : ""), onclick: () => go("#/usage/" + k) }, t)), allBox),
+        content)));
+    shell(main, "usage");
+    let u, or;
+    try {
+      [u, or] = await Promise.all([
+        api(`/api/usage?period=${period}&everyone=${S.usageAll ? "true" : "false"}`),
+        api("/api/usage/openrouter" + (refresh ? "?refresh=true" : "")).catch((e) => ({ ok: false, error: e.message })),
+      ]);
+    } catch (e) { content.replaceChildren(h("div", { class: "notice bad" }, e.message)); return; }
+    const reset = fmtTime(u.reset_at);
+    const cards = [];
+
+    // --- бесплатные модели OpenRouter
+    const fd = or && or.free_daily;
+    const freeCard = h("div", { class: "card usage-card" }, h("h3", {}, "Бесплатные модели OpenRouter, сегодня"));
+    if (fd && fd.limit) {
+      freeCard.append(
+        h("div", { class: "big-nums" },
+          h("div", {}, h("b", {}, fd.remaining ?? Math.max(0, fd.limit - (fd.used || 0))), h("small", {}, "осталось")),
+          h("div", {}, h("b", {}, fd.used ?? 0), h("small", {}, "использовано")),
+          h("div", {}, h("b", {}, fd.limit), h("small", {}, "лимит в день"))),
+        meter(fd.used || 0, fd.limit),
+        h("div", { class: "meta" }, `Обнулится в ${reset} (00:00 UTC). Лимит общий на все бесплатные модели аккаунта, считает сам OpenRouter, включая запросы, которые Hermes делает сам.`));
+    } else {
+      freeCard.append(
+        h("div", { class: "big-nums" }, h("div", {}, h("b", {}, u.or_free_app_today), h("small", {}, "запросов из приложения"))),
+        h("div", { class: "meta" }, or && or.has_key
+          ? (or.error ? "Остаток не получил: " + or.error : "OpenRouter не прислал счётчик бесплатных запросов.")
+          : "Точный остаток покажет сам OpenRouter: впиши OPENROUTER_API_KEY в .env приложения или в .env Hermes. Лимит 50 в день, а если ты купил 10+ кредитов, 1000."),
+        h("div", { class: "meta" }, `Обнулится в ${reset} (00:00 UTC).`));
+    }
+    freeCard.append(h("div", { class: "meta" }, `За последнюю минуту из приложения: ${u.or_free_app_minute} из ${u.or_free_per_minute}. Токены у бесплатных моделей OpenRouter по дням не ограничены, лимит только на число запросов.`));
+    if (u.or_last_429 && u.now - u.or_last_429.seen_at < 86400) {
+      const r = u.or_last_429;
+      freeCard.append(h("div", { class: "meta" }, `Последний отказ «слишком много запросов» был ${fmtWhen(r.seen_at)}` + (r.reset ? `, OpenRouter обещал снять его в ${fmtTime(+r.reset / 1000)}` : "") + "."));
+    }
+    cards.push(freeCard);
+
+    // --- деньги на OpenRouter (только админ)
+    if (u.is_admin) {
+      const money = h("div", { class: "card usage-card" }, h("h3", {}, "Деньги на OpenRouter"));
+      if (or && or.ok) {
+        money.append(h("div", { class: "big-nums" },
+          h("div", {}, h("b", {}, fmtUsd(or.usage_daily)), h("small", {}, "сегодня")),
+          h("div", {}, h("b", {}, fmtUsd(or.usage_weekly)), h("small", {}, "за неделю")),
+          h("div", {}, h("b", {}, fmtUsd(or.usage_monthly)), h("small", {}, "за месяц")),
+          h("div", {}, h("b", {}, fmtUsd(or.usage)), h("small", {}, "всего"))));
+        if (or.credits) money.append(h("div", { class: "meta" }, h("b", {}, "Баланс: " + fmtUsd(or.credits.balance)), ` (куплено ${fmtUsd(or.credits.total)}, потрачено ${fmtUsd(or.credits.used)})`));
+        else if (or.limit != null) money.append(h("div", { class: "meta" }, `У ключа лимит ${fmtUsd(or.limit)}${or.limit_reset ? " (" + or.limit_reset + ")" : ""}, осталось ${fmtUsd(or.limit_remaining)}.`));
+        else money.append(h("div", { class: "meta" }, or.credits_error || "Остаток баланса OpenRouter отдаёт только по ключу управления (management key). Впиши его в OPENROUTER_MANAGEMENT_KEY, если хочешь видеть баланс здесь."));
+        money.append(h("div", { class: "meta" }, "Это расход всего ключа: сюда входят и запросы Hermes, и запросы из других программ с этим ключом. Ключ взят из: " + or.key_from + "."));
+      } else {
+        money.append(h("div", { class: "meta" }, or && or.has_key ? (or.error || "OpenRouter не ответил.") : "Ключ OpenRouter не найден. Впиши OPENROUTER_API_KEY в .env приложения, или приложение возьмёт его из .env Hermes."));
+      }
+      cards.push(money);
+    }
+
+    // --- подписка Claude
+    const hasSub = u.models.some((m) => m.kind === "subscription");
+    if (u.claude_code_enabled || hasSub) {
+      const sub = h("div", { class: "card usage-card" }, h("h3", {}, "Claude по подписке"));
+      const TYPE = { five_hour: "окно 5 часов", seven_day: "неделя", seven_day_opus: "неделя, Opus", seven_day_sonnet: "неделя, Sonnet", overage: "сверх лимита" };
+      const STAT = { allowed: ["в норме", "ok"], allowed_warning: ["близко к лимиту", "warn"], rejected: ["исчерпан", "bad"] };
+      if (u.claude_limits.length) {
+        sub.append(h("div", { class: "list", style: "margin:6px 0" }, u.claude_limits.map((l) => {
+          const st = STAT[l.status] || [l.status || "?", ""];
+          return h("div", { class: "list-row" }, h("div", { class: "grow" }, h("b", {}, TYPE[l.type] || l.type),
+            h("div", { class: "sub" }, (typeof l.utilization === "number" ? `использовано ${Math.round(l.utilization * 100)}%` : "процент Claude Code не прислал")
+              + (l.resetsAt ? ` · обновится ${fmtWhen(+l.resetsAt > 1e12 ? +l.resetsAt / 1000 : +l.resetsAt)}` : "") + ` · данные ${fmtWhen(l.seen_at)}`)),
+            h("span", { class: "badge " + st[1] }, st[0]));
+        })));
+      }
+      sub.append(h("div", { class: "meta" }, "Остаток подписки приложение не видит: Claude Code сообщает только состояние лимита, а точный процент присылает обычно когда ты близко к пределу. Полная картина в самом Claude Code по команде /usage. Деньги по подписке не списываются, а «по ценам API» ниже это только для сравнения."));
+      cards.push(sub);
+    }
+
+    // --- таблица по моделям
+    const rows = u.models.map((m) => {
+      const k = KIND[m.kind] || KIND.unknown;
+      let money, left;
+      if (m.kind === "paid") {
+        money = [m.cost_usd ? fmtUsd(m.cost_usd) : null, m.cost_est_usd ? "≈" + fmtUsd(m.cost_est_usd) : null].filter(Boolean).join(" + ") || (m.cost_unknown ? "нет данных" : "$0");
+        left = "по балансу, см. выше";
+      } else if (m.kind === "subscription") {
+        money = h("span", {}, "$0", m.api_equiv_usd ? h("small", {}, "по ценам API ≈" + fmtUsd(m.api_equiv_usd)) : null);
+        left = "лимит подписки";
+      } else if (m.kind === "free") {
+        money = "$0";
+        left = m.or_free ? (fd && fd.limit ? `${fd.remaining ?? "?"} из ${fd.limit} (общий лимит)` : "общий лимит, см. выше") : "лимит не известен";
+      } else { money = "нет цены"; left = "—"; }
+      const tokens = +m.tokens_known ? h("span", {}, fmtTok(m.input_tokens) + " / " + fmtTok(m.output_tokens),
+        +m.cache_read ? h("small", {}, "из кэша " + fmtTok(m.cache_read)) : null,
+        +m.tokens_unknown ? h("small", {}, `без данных о токенах: ${m.tokens_unknown}`) : null) : h("span", { class: "status-note" }, "движок не прислал");
+      return h("tr", {},
+        h("td", {}, h("b", {}, m.label), h("small", {}, m.model || m.engine_id || ""), h("span", { class: "badge " + k[1] }, k[0])),
+        h("td", { class: "num" }, String(m.requests), +m.errors ? h("small", { class: "bad" }, `ошибок ${m.errors}`) : null,
+          period !== "today" ? h("small", {}, `сегодня ${m.today_requests}`) : null),
+        h("td", { class: "num" }, tokens),
+        h("td", { class: "num" }, money),
+        h("td", {}, left));
+    });
+    const table = u.models.length
+      ? h("div", { class: "table-wrap" }, h("table", { class: "usage-table" },
+          h("thead", {}, h("tr", {}, h("th", {}, "Модель"), h("th", { class: "num" }, "Ответов"), h("th", { class: "num" }, "Токены вход / выход"), h("th", { class: "num" }, "Деньги"), h("th", {}, "Осталось"))),
+          h("tbody", {}, rows)))
+      : h("div", { class: "notice" }, "За этот период ответов ещё не было. Счёт ведётся с этой версии приложения, старые чаты не учтены.");
+    const notes = h("div", { class: "meta", style: "margin-top:10px" },
+      "Один ответ = одно сообщение в чате. Hermes на один ответ может сделать несколько запросов к модели (инструменты, подагенты), поэтому счётчик OpenRouter бывает больше. Деньги со знаком ≈ посчитаны по ценам из списка моделей, когда движок не прислал точную цену."
+      + (u.hermes_default.model ? ` Основная модель Hermes сейчас: ${u.hermes_default.model}.` : ""));
+    content.replaceChildren(h("div", { class: "usage-cards" }, cards), h("h3", { style: "margin:22px 0 8px" }, "По моделям"), table, notes);
   }
 
   // ------------------------------------------------------------ админка
