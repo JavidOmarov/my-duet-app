@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Поддельная программа `claude` для проверки: печатает события как `claude -p --output-format stream-json`.
+
+Пишет полученные аргументы в файл FAKE_CLAUDE_LOG (если задан), чтобы тест проверил флаги.
+"""
+import json
+import os
+import sys
+import uuid
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("2.1.400 (Claude Code) — fake")
+    sys.exit(0)
+prompt = sys.stdin.read()
+log = os.environ.get("FAKE_CLAUDE_LOG")
+if log:
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"args": args, "prompt": prompt, "cwd": os.getcwd(),
+                            "has_api_key": "ANTHROPIC_API_KEY" in os.environ}, ensure_ascii=False) + "\n")
+
+
+def out(ev):
+    print(json.dumps(ev, ensure_ascii=False), flush=True)
+
+
+resume = args[args.index("--resume") + 1] if "--resume" in args else None
+if resume == "gone-session":
+    out({"type": "result", "subtype": "error_during_execution", "is_error": True,
+         "result": "No conversation found with session ID: gone-session"})
+    sys.exit(1)
+sid = resume or str(uuid.uuid4())
+out({"type": "system", "subtype": "init", "session_id": sid, "tools": ["Read"], "model": "opus"})
+out({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/tmp/x.md"}}]}, "parent_tool_use_id": None})
+text = f"Claude Code ответил. Продолжение: {'да' if resume else 'нет'}. Длина запроса: {len(prompt)}."
+for part in [text[:10], text[10:]]:
+    out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": part}}, "parent_tool_use_id": None})
+out({"type": "result", "subtype": "success", "is_error": False, "result": text, "session_id": sid, "total_cost_usd": 0})

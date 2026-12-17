@@ -1,0 +1,12 @@
+# Пример: Hermes с API-сервером как служба. Проверь путь к hermes командой: which hermes
+[Unit]
+Description=Hermes Agent gateway (API для My Duet)
+After=network-online.target
+
+[Service]
+User=USER
+ExecStart=/home/USER/.local/bin/hermes gateway
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

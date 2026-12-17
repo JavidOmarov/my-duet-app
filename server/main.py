@@ -1,0 +1,863 @@
+"""My Duet — приложение-интерфейс для твоих агентов. Запуск: python -m server (см. README)."""
+import asyncio
+import json
+import shutil
+import time
+from datetime import datetime
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import auth, config, db, engines, files, registry
+
+app = FastAPI(title="My Duet", docs_url=None, redoc_url=None, openapi_url=None)
+STATIC = config.APP_DIR / "static"
+SETUP_WARNING = auth.ensure_admin()
+RUNS: dict[str, dict] = {}  # chat_id -> {"task": Task, "queues": [Queue]}
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    resp = await call_next(request)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self'; connect-src 'self'; frame-ancestors 'none'"
+    )
+    return resp
+
+
+@app.exception_handler(registry.RegistryError)
+async def registry_error(_, exc: registry.RegistryError):
+    return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+# ------------------------------------------------------------------ вход
+
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/api/login")
+async def login(body: LoginIn, request: Request):
+    key = (request.client.host if request.client else "?") + ":" + body.username.lower()
+    if auth.too_many_attempts(key):
+        raise HTTPException(429, "Слишком много попыток. Подожди 10 минут.")
+    user = db.q1("SELECT * FROM users WHERE username = ?", (body.username.strip().lower(),))
+    if not user or not auth.check_password(body.password, user["pw_hash"]):
+        auth.note_failure(key)
+        raise HTTPException(401, "Неверный логин или пароль")
+    token = auth.create_session(user["id"])
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(auth.COOKIE, token, httponly=True, samesite="lax", secure=config.COOKIE_SECURE,
+                    max_age=auth.SESSION_DAYS * 86400, path="/")
+    return resp
+
+
+@app.post("/api/logout")
+async def logout(request: Request):
+    token = request.cookies.get(auth.COOKIE)
+    if token:
+        auth.drop_session(token)
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(auth.COOKIE, path="/")
+    return resp
+
+
+@app.get("/api/setup")
+async def setup_state():
+    return {"warning": SETUP_WARNING or auth.ensure_admin()}
+
+
+class PasswordIn(BaseModel):
+    old: str
+    new: str
+
+
+@app.post("/api/me/password")
+async def change_password(body: PasswordIn, user=Depends(auth.current_user)):
+    row = db.q1("SELECT pw_hash FROM users WHERE id = ?", (user["id"],))
+    if not auth.check_password(body.old, row["pw_hash"]):
+        raise HTTPException(400, "Старый пароль не подходит")
+    if len(body.new) < 8:
+        raise HTTPException(400, "Новый пароль: не короче 8 символов")
+    db.ex("UPDATE users SET pw_hash = ? WHERE id = ?", (auth.hash_password(body.new), user["id"]))
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ общие данные
+
+def _engines_for(user: dict) -> list[dict]:
+    out = []
+    for e in registry.engines():
+        e = dict(e)
+        if e.get("only_admin") and user["role"] != "admin":
+            e["available"] = False
+            e["why_off"] = "Claude Code по подписке доступен только владельцу подписки."
+        out.append(e)
+    return out
+
+
+@app.get("/api/bootstrap")
+async def bootstrap(user=Depends(auth.current_user)):
+    reg = registry.load()
+    return {
+        "me": user,
+        "departments": reg.get("departments", {}),
+        "agents": [
+            {k: a.get(k) for k in ("id", "number", "title", "department", "department_title", "lead", "description", "engine", "skills")}
+            for a in reg.get("agents", [])
+        ],
+        "engines": _engines_for(user),
+        "default_engine": registry.default_engine_id(),
+        "registry_missing": bool(reg.get("missing")),
+        "myduet_dir": str(config.MYDUET_DIR),
+        "projects": _projects(user),
+    }
+
+
+# ------------------------------------------------------------------ проекты
+
+def _projects(user):
+    return db.q(
+        "SELECT p.*, (SELECT COUNT(*) FROM chats c WHERE c.project_id = p.id) AS chats, "
+        "(SELECT COUNT(*) FROM project_files f WHERE f.project_id = p.id) AS files "
+        "FROM projects p WHERE p.user_id = ? ORDER BY p.updated_at DESC",
+        (user["id"],),
+    )
+
+
+def _project(pid: str, user: dict) -> dict:
+    p = db.q1("SELECT * FROM projects WHERE id = ? AND user_id = ?", (pid, user["id"]))
+    if not p:
+        raise HTTPException(404, "Проект не найден")
+    return p
+
+
+def project_dir(pid: str) -> Path:
+    return config.DATA_DIR / "projects" / pid / "files"
+
+
+class ProjectIn(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    instructions: str | None = None
+
+
+@app.get("/api/projects")
+async def list_projects(user=Depends(auth.current_user)):
+    return _projects(user)
+
+
+@app.post("/api/projects")
+async def create_project(body: ProjectIn, user=Depends(auth.current_user)):
+    pid = db.new_id()
+    db.ex(
+        "INSERT INTO projects(id, user_id, name, description, instructions, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+        (pid, user["id"], (body.name or "Новый проект").strip()[:120], body.description or "", body.instructions or "", db.now(), db.now()),
+    )
+    project_dir(pid).mkdir(parents=True, exist_ok=True)
+    return _project(pid, user)
+
+
+@app.get("/api/projects/{pid}")
+async def get_project(pid: str, user=Depends(auth.current_user)):
+    p = _project(pid, user)
+    p["files"] = db.q("SELECT id, name, size, mime, text_chars, created_at FROM project_files WHERE project_id = ? ORDER BY name", (pid,))
+    p["chats"] = db.q("SELECT id, title, agent_id, engine_id, updated_at FROM chats WHERE project_id = ? ORDER BY updated_at DESC", (pid,))
+    p["folder"] = str(project_dir(pid))
+    return p
+
+
+@app.patch("/api/projects/{pid}")
+async def update_project(pid: str, body: ProjectIn, user=Depends(auth.current_user)):
+    p = _project(pid, user)
+    db.ex(
+        "UPDATE projects SET name = ?, description = ?, instructions = ?, updated_at = ? WHERE id = ?",
+        ((body.name if body.name is not None else p["name"]).strip()[:120] or p["name"],
+         body.description if body.description is not None else p["description"],
+         body.instructions if body.instructions is not None else p["instructions"], db.now(), pid),
+    )
+    return _project(pid, user)
+
+
+@app.delete("/api/projects/{pid}")
+async def delete_project(pid: str, user=Depends(auth.current_user)):
+    _project(pid, user)
+    db.ex("DELETE FROM chats WHERE project_id = ?", (pid,))
+    db.ex("DELETE FROM projects WHERE id = ?", (pid,))
+    shutil.rmtree(config.DATA_DIR / "projects" / pid, ignore_errors=True)
+    return {"ok": True}
+
+
+async def _save_upload(up: UploadFile, folder: Path) -> tuple[str, Path, int]:
+    name = files.safe_name(up.filename or "file")
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / name
+    stem, suffix, n = dest.stem, dest.suffix, 1
+    while dest.exists():
+        dest = folder / f"{stem} ({n}){suffix}"
+        n += 1
+    size = 0
+    limit = config.MAX_UPLOAD_MB * 1024 * 1024
+    with dest.open("wb") as fh:
+        while chunk := await up.read(1024 * 1024):
+            size += len(chunk)
+            if size > limit:
+                fh.close()
+                dest.unlink(missing_ok=True)
+                raise HTTPException(413, f"Файл больше {config.MAX_UPLOAD_MB} МБ")
+            fh.write(chunk)
+    return dest.name, dest, size
+
+
+@app.post("/api/projects/{pid}/files")
+async def upload_project_files(pid: str, request: Request, upload: list[UploadFile] = File(...), user=Depends(auth.current_user)):
+    _project(pid, user)
+    out = []
+    for up in upload:
+        name, dest, size = await _save_upload(up, project_dir(pid))
+        text = await asyncio.to_thread(files.extract_text, dest, name)
+        fid = db.new_id()
+        db.ex(
+            "INSERT INTO project_files(id, project_id, name, stored_path, size, mime, text_chars, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (fid, pid, name, str(dest), size, files.guess_mime(name), len(text), db.now()),
+        )
+        out.append({"id": fid, "name": name, "size": size, "text_chars": len(text)})
+    db.ex("UPDATE projects SET updated_at = ? WHERE id = ?", (db.now(), pid))
+    return out
+
+
+@app.delete("/api/projects/{pid}/files/{fid}")
+async def delete_project_file(pid: str, fid: str, user=Depends(auth.current_user)):
+    _project(pid, user)
+    f = db.q1("SELECT * FROM project_files WHERE id = ? AND project_id = ?", (fid, pid))
+    if not f:
+        raise HTTPException(404, "Файл не найден")
+    Path(f["stored_path"]).unlink(missing_ok=True)
+    db.ex("DELETE FROM project_files WHERE id = ?", (fid,))
+    return {"ok": True}
+
+
+@app.get("/api/projects/{pid}/files/{fid}")
+async def download_project_file(pid: str, fid: str, user=Depends(auth.current_user)):
+    _project(pid, user)
+    f = db.q1("SELECT * FROM project_files WHERE id = ? AND project_id = ?", (fid, pid))
+    if not f or not Path(f["stored_path"]).exists():
+        raise HTTPException(404, "Файл не найден")
+    return FileResponse(f["stored_path"], filename=f["name"])
+
+
+# ------------------------------------------------------------------ вложения в сообщениях
+
+@app.post("/api/uploads")
+async def upload(upload: UploadFile = File(...), user=Depends(auth.current_user)):
+    folder = config.DATA_DIR / "uploads" / user["id"] / db.new_id()
+    name, dest, size = await _save_upload(upload, folder)
+    uid = db.new_id()
+    db.ex(
+        "INSERT INTO uploads(id, user_id, name, stored_path, size, mime, created_at) VALUES (?,?,?,?,?,?,?)",
+        (uid, user["id"], name, str(dest), size, files.guess_mime(name), db.now()),
+    )
+    return {"id": uid, "name": name, "size": size, "is_image": files.is_image(name)}
+
+
+@app.get("/api/uploads/{uid}")
+async def get_upload(uid: str, user=Depends(auth.current_user)):
+    u = db.q1("SELECT * FROM uploads WHERE id = ? AND user_id = ?", (uid, user["id"]))
+    if not u or not Path(u["stored_path"]).exists():
+        raise HTTPException(404, "Файл не найден")
+    return FileResponse(u["stored_path"], filename=u["name"])
+
+
+# ------------------------------------------------------------------ чаты
+
+class ChatIn(BaseModel):
+    project_id: str | None = None
+    agent_id: str | None = None
+    engine_id: str | None = None
+    title: str | None = None
+    pinned: bool | None = None
+
+
+def _chat(cid: str, user: dict) -> dict:
+    c = db.q1("SELECT * FROM chats WHERE id = ? AND user_id = ?", (cid, user["id"]))
+    if not c:
+        raise HTTPException(404, "Чат не найден")
+    return c
+
+
+def _check_engine(engine_id: str, user: dict) -> str:
+    e = next((x for x in _engines_for(user) if x["id"] == (engine_id or "")), None)
+    if not e:
+        raise HTTPException(400, "Такой модели нет в списке")
+    if not e.get("available", True):
+        raise HTTPException(400, e.get("why_off") or "Эта модель сейчас недоступна")
+    return e["id"]
+
+
+@app.get("/api/chats")
+async def list_chats(project_id: str | None = None, q: str | None = None, user=Depends(auth.current_user)):
+    sql = ("SELECT c.id, c.title, c.project_id, c.agent_id, c.engine_id, c.pinned, c.updated_at, p.name AS project_name "
+           "FROM chats c LEFT JOIN projects p ON p.id = c.project_id WHERE c.user_id = ?")
+    args: list = [user["id"]]
+    if project_id:
+        sql += " AND c.project_id = ?"
+        args.append(project_id)
+    if q:
+        sql += " AND (c.title LIKE ? OR c.id IN (SELECT chat_id FROM messages WHERE content LIKE ?))"
+        args += [f"%{q}%", f"%{q}%"]
+    sql += " ORDER BY c.pinned DESC, c.updated_at DESC LIMIT 300"
+    return db.q(sql, args)
+
+
+@app.post("/api/chats")
+async def create_chat(body: ChatIn, user=Depends(auth.current_user)):
+    if body.project_id:
+        _project(body.project_id, user)
+    agent_id = body.agent_id or "main-assistant"
+    if not registry.agent(agent_id) and registry.load().get("agents"):
+        raise HTTPException(400, "Такого агента нет")
+    engine_id = _check_engine(body.engine_id if body.engine_id is not None else registry.default_engine_id(), user)
+    cid = db.new_id()
+    db.ex(
+        "INSERT INTO chats(id, user_id, project_id, title, agent_id, engine_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        (cid, user["id"], body.project_id, "Новый чат", agent_id, engine_id, db.now(), db.now()),
+    )
+    return _chat(cid, user)
+
+
+@app.get("/api/chats/{cid}")
+async def get_chat(cid: str, user=Depends(auth.current_user)):
+    c = _chat(cid, user)
+    c["messages"] = [_msg_out(m) for m in db.q("SELECT * FROM messages WHERE chat_id = ? ORDER BY created_at", (cid,))]
+    c["running"] = cid in RUNS
+    return c
+
+
+def _msg_out(m: dict) -> dict:
+    m = dict(m)
+    m["tools"] = json.loads(m.get("tools") or "[]")
+    m["attachments"] = json.loads(m.get("attachments") or "[]")
+    return m
+
+
+@app.patch("/api/chats/{cid}")
+async def update_chat(cid: str, body: ChatIn, user=Depends(auth.current_user)):
+    c = _chat(cid, user)
+    fields = {}
+    if body.title is not None:
+        fields["title"] = body.title.strip()[:120] or c["title"]
+    if body.agent_id is not None:
+        if not registry.agent(body.agent_id):
+            raise HTTPException(400, "Такого агента нет")
+        fields["agent_id"] = body.agent_id
+    if body.engine_id is not None:
+        fields["engine_id"] = _check_engine(body.engine_id, user)
+    if body.project_id is not None:
+        if body.project_id:
+            _project(body.project_id, user)
+        fields["project_id"] = body.project_id or None
+    if body.pinned is not None:
+        fields["pinned"] = 1 if body.pinned else 0
+    if fields:
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        db.ex(f"UPDATE chats SET {sets} WHERE id = ?", (*fields.values(), cid))
+    return _chat(cid, user)
+
+
+@app.delete("/api/chats/{cid}")
+async def delete_chat(cid: str, user=Depends(auth.current_user)):
+    _chat(cid, user)
+    run = RUNS.get(cid)
+    if run:
+        run["task"].cancel()
+    db.ex("DELETE FROM chats WHERE id = ?", (cid,))
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ сборка запроса к ИИ
+
+def _system_prompt(chat: dict, user: dict) -> str:
+    reg = registry.load()
+    agent = registry.agent(chat["agent_id"]) or {}
+    root = config.MYDUET_DIR
+    parts = []
+    body = registry.agent_prompt(chat["agent_id"])
+    if body:
+        parts.append(body)
+    else:
+        parts.append("Ты личный ассистент Джавида. Отвечай по делу, на языке собеседника.")
+    now = datetime.now().astimezone()
+    parts.append(
+        "## Где ты работаешь\n"
+        f"- Сейчас {now:%Y-%m-%d %H:%M} ({now.tzname()}). Пользователь: {user['username']}.\n"
+        f"- Ты отвечаешь в приложении My Duet, агент «{agent.get('title') or chat['agent_id']}».\n"
+        f"- Набор агентов и навыков лежит в папке {root}. Реестр: {root / 'registry.json'}, "
+        f"память: {root / 'memory'}.\n"
+        "- Ответ показывается в чате с поддержкой Markdown."
+    )
+    skill_lines = []
+    for sid in agent.get("skills") or []:
+        s = registry.skill(sid)
+        if s:
+            skill_lines.append(f"- **{sid}** — {s['description']} Файл: {root / s['file']}")
+    if skill_lines:
+        parts.append("## Твои навыки\nКогда задача подходит под навык, сначала прочитай его файл и следуй ему.\n" + "\n".join(skill_lines))
+    if chat["agent_id"] == "main-assistant":
+        team = [f"- {a['id']} ({a['title']}, {a.get('department_title', '')}): {a['description']}"
+                for a in reg.get("agents", []) if a["id"] != "main-assistant"]
+        if team:
+            parts.append(
+                "## Команда подагентов\nИнструкция каждого — в файле из реестра (поле prompt_file). "
+                "Если твой движок умеет запускать подагентов (delegate_task в Hermes, подагенты в Claude Code), "
+                "отдавай им работу с их инструкцией как брифом.\n" + "\n".join(team)
+            )
+    if chat.get("project_id"):
+        parts.append(_project_context(chat["project_id"]))
+    return "\n\n".join(parts)
+
+
+def _project_context(pid: str) -> str:
+    p = db.q1("SELECT * FROM projects WHERE id = ?", (pid,))
+    if not p:
+        return ""
+    out = [f"## Проект «{p['name']}»"]
+    if p["description"]:
+        out.append(p["description"])
+    if p["instructions"]:
+        out.append("### Инструкции проекта (выполняй их)\n" + p["instructions"])
+    fl = db.q("SELECT * FROM project_files WHERE project_id = ? ORDER BY name", (pid,))
+    if fl:
+        out.append(f"### Файлы проекта\nПапка: {project_dir(pid)}. Если текста файла ниже нет или он обрезан, "
+                   "прочитай файл сам по пути своими инструментами.")
+        budget = config.PROJECT_CONTEXT_CHARS
+        for f in fl:
+            path = Path(f["stored_path"])
+            line = f"- {f['name']} ({f['size']} байт) — {path}"
+            text = files.extract_text(path, f["name"]) if f["text_chars"] else ""
+            if text and budget > 0:
+                piece = text[:budget]
+                budget -= len(piece)
+                cut = "" if len(piece) == len(text) else "\n[…текст обрезан, дальше читай файл по пути]"
+                out.append(f"{line}\n<file name=\"{f['name']}\">\n{piece}{cut}\n</file>")
+            else:
+                out.append(line + ("" if text else " (текст не извлекается: картинка или бинарный файл)"))
+    return "\n".join(out)
+
+
+def _attachment_block(att: list[dict], include_images: bool) -> tuple[str, list[dict]]:
+    """Текст вложений для сообщения и список картинок (data URL) для последнего сообщения."""
+    text_parts, images = [], []
+    for a in att:
+        path = Path(a.get("path", ""))
+        if not path.exists():
+            text_parts.append(f"[вложение {a['name']} не найдено]")
+            continue
+        if files.is_image(a["name"]):
+            if include_images:
+                images.append({"type": "image_url", "image_url": {"url": files.image_data_url(path, a["name"])}})
+            text_parts.append(f"[картинка: {a['name']}, путь: {path}]")
+            continue
+        t = files.extract_text(path, a["name"], limit=200_000)
+        if t:
+            text_parts.append(f"<attachment name=\"{a['name']}\" path=\"{path}\">\n{t}\n</attachment>")
+        else:
+            text_parts.append(f"[файл: {a['name']}, путь: {path}]")
+    return "\n\n".join(text_parts), images
+
+
+def _openai_messages(chat: dict, user: dict, history: list[dict]) -> list[dict]:
+    msgs = [{"role": "system", "content": _system_prompt(chat, user)}]
+    last_user = max((i for i, m in enumerate(history) if m["role"] == "user"), default=-1)
+    for i, m in enumerate(history):
+        if m["role"] not in ("user", "assistant") or (m["role"] == "assistant" and not m["content"].strip()):
+            continue
+        att = json.loads(m.get("attachments") or "[]")
+        content = m["content"]
+        if att and m["role"] == "user":
+            block, images = _attachment_block(att, include_images=(i == last_user))
+            content = (content + "\n\n" + block).strip()
+            if images:
+                msgs.append({"role": "user", "content": [{"type": "text", "text": content}] + images})
+                continue
+        msgs.append({"role": m["role"], "content": content})
+    return msgs
+
+
+def _cc_prompt(chat: dict, history: list[dict], resume: bool) -> str:
+    """Для Claude Code: при продолжении — только новое сообщение, иначе вся переписка текстом."""
+    last = history[-1]
+    att = json.loads(last.get("attachments") or "[]")
+    block, _ = _attachment_block(att, include_images=False)
+    new_text = (last["content"] + ("\n\n" + block if block else "")).strip()
+    earlier = [m for m in history[:-1] if m["role"] in ("user", "assistant") and m["content"].strip()]
+    if resume or not earlier:
+        return new_text
+    lines = ["Это продолжение разговора из приложения. Предыдущая переписка:"]
+    for m in earlier[-40:]:
+        who = "Пользователь" if m["role"] == "user" else "Ассистент"
+        lines.append(f"### {who}\n{m['content']}")
+    lines.append("### Новое сообщение пользователя\n" + new_text)
+    return "\n\n".join(lines)
+
+
+# ------------------------------------------------------------------ отправка и поток ответа
+
+class SendIn(BaseModel):
+    content: str = ""
+    upload_ids: list[str] = []
+    retry: bool = False
+
+
+async def _publish(run: dict, event: dict) -> None:
+    for q in list(run["queues"]):
+        await q.put(event)
+
+
+async def _run_chat(chat: dict, user: dict, msg_id: str, run: dict) -> None:
+    history = db.q("SELECT * FROM messages WHERE chat_id = ? AND id != ? ORDER BY created_at", (chat["id"], msg_id))
+    engine = registry.engine(chat["engine_id"]) or registry.engine("")
+    text, tools, status, error = "", [], "done", ""
+    last_save = time.time()
+    try:
+        if engine and engine.get("provider") == "claude-code":
+            if user["role"] != "admin":
+                raise RuntimeError("Claude Code по подписке доступен только владельцу подписки.")
+            cwd = project_dir(chat["project_id"]) if chat.get("project_id") else config.DATA_DIR / "claude-code" / "chats" / chat["id"]
+            resume_id = chat.get("cc_session_id") or ""
+            attempt = 0
+            while True:
+                attempt += 1
+                retry = False
+                stream = engines.claude_stream(_cc_prompt(chat, history, bool(resume_id)), _system_prompt(chat, user),
+                                               engine.get("model") or "", resume_id, cwd)
+                async for ev in stream:
+                    if ev["type"] == "error" and ev["message"].startswith("RESUME_FAILED:") and attempt == 1 and not text:
+                        resume_id = ""
+                        db.ex("UPDATE chats SET cc_session_id = '' WHERE id = ?", (chat["id"],))
+                        retry = True
+                        break
+                    text, tools, status, error = await _handle(ev, run, chat, text, tools, status, error)
+                    if time.time() - last_save > 1.5:
+                        _save_msg(msg_id, text, tools, "streaming")
+                        last_save = time.time()
+                if not retry:
+                    break
+        else:
+            msgs = _openai_messages(chat, user, history)
+            async for ev in engines.hermes_stream(msgs, engine, chat["id"], user):
+                text, tools, status, error = await _handle(ev, run, chat, text, tools, status, error)
+                if time.time() - last_save > 1.5:
+                    _save_msg(msg_id, text, tools, "streaming")
+                    last_save = time.time()
+    except asyncio.CancelledError:
+        status = "stopped"
+    except Exception as exc:  # ответ не должен потеряться из-за ошибки
+        status, error = "error", str(exc)
+        await _publish(run, {"type": "error", "message": error})
+    finally:
+        if status == "error" and error and error not in text:
+            text = (text + "\n\n" if text else "") + f"⚠️ {error}"
+        _save_msg(msg_id, text, tools, status)
+        db.ex("UPDATE chats SET updated_at = ? WHERE id = ?", (db.now(), chat["id"]))
+        await _publish(run, {"type": "end", "status": status, "message_id": msg_id})
+        RUNS.pop(chat["id"], None)
+
+
+async def _handle(ev, run, chat, text, tools, status, error):
+    t = ev["type"]
+    if t == "delta":
+        text += ev["text"]
+    elif t == "tool":
+        tools.append({"name": ev.get("name", ""), "detail": ev.get("detail", ""), "at": time.time()})
+    elif t == "session":
+        db.ex("UPDATE chats SET cc_session_id = ? WHERE id = ?", (ev["cc_session_id"], chat["id"]))
+        return text, tools, status, error
+    elif t == "error":
+        status, error = "error", ev["message"]
+    elif t == "done":
+        return text, tools, status, error
+    await _publish(run, ev)
+    return text, tools, status, error
+
+
+def _save_msg(msg_id, text, tools, status):
+    db.ex("UPDATE messages SET content = ?, tools = ?, status = ? WHERE id = ?",
+          (text, json.dumps(tools, ensure_ascii=False), status, msg_id))
+
+
+@app.post("/api/chats/{cid}/send")
+async def send(cid: str, body: SendIn, user=Depends(auth.current_user)):
+    chat = _chat(cid, user)
+    if cid in RUNS:
+        raise HTTPException(409, "В этом чате уже идёт ответ. Дождись или нажми «Стоп».")
+    if body.retry:
+        last = db.q1("SELECT * FROM messages WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1", (cid,))
+        if last and last["role"] == "assistant":
+            db.ex("DELETE FROM messages WHERE id = ?", (last["id"],))
+        if not db.q1("SELECT id FROM messages WHERE chat_id = ? AND role = 'user'", (cid,)):
+            raise HTTPException(400, "Нечего повторять")
+        # Сессию Claude Code начинаем заново с полной перепиской, чтобы не было старого ответа.
+        db.ex("UPDATE chats SET cc_session_id = '' WHERE id = ?", (cid,))
+        chat = _chat(cid, user)
+    else:
+        content = body.content.strip()
+        atts = []
+        for uid in body.upload_ids[:20]:
+            u = db.q1("SELECT * FROM uploads WHERE id = ? AND user_id = ?", (uid, user["id"]))
+            if u:
+                atts.append({"id": u["id"], "name": u["name"], "size": u["size"], "path": u["stored_path"],
+                             "is_image": files.is_image(u["name"])})
+        if not content and not atts:
+            raise HTTPException(400, "Пустое сообщение")
+        db.ex(
+            "INSERT INTO messages(id, chat_id, role, content, attachments, engine_id, agent_id, status, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (db.new_id(), cid, "user", content, json.dumps(atts, ensure_ascii=False), chat["engine_id"], chat["agent_id"], "done", db.now()),
+        )
+        if chat["title"] == "Новый чат":
+            title = (content or atts[0]["name"]).replace("\n", " ")
+            db.ex("UPDATE chats SET title = ? WHERE id = ?", (title[:60] + ("…" if len(title) > 60 else ""), cid))
+    msg_id = db.new_id()
+    db.ex(
+        "INSERT INTO messages(id, chat_id, role, content, engine_id, agent_id, status, created_at) VALUES (?,?,?,?,?,?,?,?)",
+        (msg_id, cid, "assistant", "", chat["engine_id"], chat["agent_id"], "streaming", db.now() + 0.001),
+    )
+    queue: asyncio.Queue = asyncio.Queue()
+    run = {"queues": [queue]}
+    RUNS[cid] = run
+    # Ответ считается в фоне: если закрыть вкладку, он всё равно допишется и сохранится.
+    run["task"] = asyncio.create_task(_run_chat(chat, user, msg_id, run))
+
+    async def stream():
+        yield json.dumps({"type": "start", "message_id": msg_id}) + "\n"
+        try:
+            while True:
+                ev = await queue.get()
+                yield json.dumps(ev, ensure_ascii=False) + "\n"
+                if ev["type"] == "end":
+                    break
+        finally:
+            if queue in run["queues"]:
+                run["queues"].remove(queue)
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.post("/api/chats/{cid}/stop")
+async def stop(cid: str, user=Depends(auth.current_user)):
+    _chat(cid, user)
+    run = RUNS.get(cid)
+    if run:
+        run["task"].cancel()
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ админка
+
+class AgentIn(BaseModel):
+    name: str
+    description: str = ""
+    title: str = ""
+    department: str = "tasks"
+    lead: str | None = None
+    skills: list[str] = []
+    engine: str = ""
+    tools: str | None = None
+    body: str = ""
+
+
+class SkillIn(BaseModel):
+    name: str
+    description: str = ""
+    engine: str = ""
+    body: str = ""
+
+
+@app.get("/api/admin/agents/{aid}")
+async def admin_get_agent(aid: str, user=Depends(auth.admin_user)):
+    return registry.read_agent(aid)
+
+
+@app.post("/api/admin/agents")
+async def admin_create_agent(body: AgentIn, user=Depends(auth.admin_user)):
+    return registry.save_agent(None, body.model_dump())
+
+
+@app.put("/api/admin/agents/{aid}")
+async def admin_update_agent(aid: str, body: AgentIn, user=Depends(auth.admin_user)):
+    return registry.save_agent(aid, body.model_dump(exclude_unset=False))
+
+
+@app.delete("/api/admin/agents/{aid}")
+async def admin_delete_agent(aid: str, user=Depends(auth.admin_user)):
+    return {"log": registry.delete_item("agent", aid)}
+
+
+@app.get("/api/admin/skills")
+async def admin_list_skills(user=Depends(auth.admin_user)):
+    return registry.load().get("skills", [])
+
+
+@app.get("/api/admin/skills/{sid}")
+async def admin_get_skill(sid: str, user=Depends(auth.admin_user)):
+    return registry.read_skill(sid)
+
+
+@app.post("/api/admin/skills")
+async def admin_create_skill(body: SkillIn, user=Depends(auth.admin_user)):
+    return registry.save_skill(None, body.model_dump())
+
+
+@app.put("/api/admin/skills/{sid}")
+async def admin_update_skill(sid: str, body: SkillIn, user=Depends(auth.admin_user)):
+    return registry.save_skill(sid, body.model_dump())
+
+
+@app.delete("/api/admin/skills/{sid}")
+async def admin_delete_skill(sid: str, user=Depends(auth.admin_user)):
+    return {"log": registry.delete_item("skill", sid)}
+
+
+@app.get("/api/admin/history")
+async def admin_history(file: str, user=Depends(auth.admin_user)):
+    return registry.history(file)
+
+
+class RestoreIn(BaseModel):
+    file: str
+    backup: str
+
+
+@app.post("/api/admin/restore")
+async def admin_restore(body: RestoreIn, user=Depends(auth.admin_user)):
+    registry.restore(body.file, body.backup)
+    return {"ok": True}
+
+
+@app.get("/api/admin/history/view")
+async def admin_history_view(backup: str, user=Depends(auth.admin_user)):
+    p = (config.MYDUET_DIR / backup).resolve()
+    if (config.MYDUET_DIR / ".history").resolve() not in p.parents or not p.exists():
+        raise HTTPException(404, "Не найдено")
+    return {"text": p.read_text(encoding="utf-8")}
+
+
+class ActiveIn(BaseModel):
+    id: str
+
+
+@app.post("/api/admin/engines/active")
+async def admin_set_active(body: ActiveIn, user=Depends(auth.admin_user)):
+    return {"log": registry.set_active_engine(body.id)}
+
+
+class EngineIn(BaseModel):
+    id: str
+    label: str = ""
+    provider: str = "openrouter"
+    model: str
+    free: bool = False
+    price_in: float = 0
+    price_out: float = 0
+    context: str = ""
+    reasoning: bool = False
+    note: str = ""
+
+
+@app.post("/api/admin/engines")
+async def admin_add_engine(body: EngineIn, user=Depends(auth.admin_user)):
+    return {"log": registry.add_engine(body.model_dump())}
+
+
+@app.get("/api/admin/status")
+async def admin_status(user=Depends(auth.admin_user)):
+    hermes, claude = await asyncio.gather(engines.hermes_status(), engines.claude_status())
+    ok, log = await asyncio.to_thread(registry.rebuild, True)
+    return {
+        "hermes": hermes,
+        "claude_code": claude,
+        "registry": {"ok": ok, "log": log, "dir": str(config.MYDUET_DIR)},
+        "skills_sync_dir": config.HERMES_SKILLS_DIR,
+    }
+
+
+@app.post("/api/admin/rebuild")
+async def admin_rebuild(user=Depends(auth.admin_user)):
+    ok, log = await asyncio.to_thread(registry.rebuild)
+    registry._cache["mtime"] = None
+    if not ok:
+        raise HTTPException(400, log)
+    return {"log": log}
+
+
+@app.post("/api/admin/sync-skills")
+async def admin_sync_skills(user=Depends(auth.admin_user)):
+    """Копирует навыки набора в папку навыков Hermes (HERMES_SKILLS_DIR), чтобы Hermes видел их сам."""
+    if not config.HERMES_SKILLS_DIR:
+        raise HTTPException(400, "Впиши HERMES_SKILLS_DIR в .env, например ~/.hermes/skills/my-duet")
+    dest = Path(config.HERMES_SKILLS_DIR).expanduser()
+    src = config.MYDUET_DIR / "skills"
+    count = 0
+    for d in sorted(src.iterdir()):
+        if (d / "SKILL.md").exists():
+            shutil.copytree(d, dest / d.name, dirs_exist_ok=True)
+            count += 1
+    return {"copied": count, "to": str(dest)}
+
+
+class UserIn(BaseModel):
+    username: str
+    password: str
+    role: str = "user"
+
+
+@app.get("/api/admin/users")
+async def admin_users(user=Depends(auth.admin_user)):
+    return db.q("SELECT id, username, role, created_at FROM users ORDER BY created_at")
+
+
+@app.post("/api/admin/users")
+async def admin_add_user(body: UserIn, user=Depends(auth.admin_user)):
+    name = body.username.strip().lower()
+    if not registry.valid_id(name.replace("_", "-").replace(".", "-")):
+        raise HTTPException(400, "Логин: латиница и цифры")
+    if len(body.password) < 8:
+        raise HTTPException(400, "Пароль: не короче 8 символов")
+    if db.q1("SELECT id FROM users WHERE username = ?", (name,)):
+        raise HTTPException(400, "Такой логин уже есть")
+    db.ex("INSERT INTO users(id, username, pw_hash, role, created_at) VALUES (?,?,?,?,?)",
+          (db.new_id(), name, auth.hash_password(body.password), "admin" if body.role == "admin" else "user", db.now()))
+    return {"ok": True}
+
+
+@app.delete("/api/admin/users/{uid}")
+async def admin_delete_user(uid: str, user=Depends(auth.admin_user)):
+    if uid == user["id"]:
+        raise HTTPException(400, "Себя удалить нельзя")
+    db.ex("DELETE FROM users WHERE id = ?", (uid,))
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ интерфейс
+
+@app.get("/api/health")
+async def health():
+    return {"ok": True}
+
+
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+@app.get("/{path:path}")
+async def spa(path: str):
+    if path.startswith("api/"):
+        raise HTTPException(404)
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})

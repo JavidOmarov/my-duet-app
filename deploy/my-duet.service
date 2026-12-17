@@ -1,0 +1,15 @@
+# Пример для Linux-сервера (например, Oracle Cloud Always Free): приложение запускается само после перезагрузки.
+# Поставь: sudo cp deploy/my-duet.service /etc/systemd/system/ && sudo systemctl enable --now my-duet
+# Замени USER и пути на свои. Hermes запускается отдельно (hermes gateway), см. README.
+[Unit]
+Description=My Duet (интерфейс над Hermes Agent)
+After=network-online.target
+
+[Service]
+User=USER
+WorkingDirectory=/home/USER/my-duet-app
+ExecStart=/home/USER/my-duet-app/.venv/bin/python -m server
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

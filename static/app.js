@@ -1,0 +1,809 @@
+/* My Duet — интерфейс. Без сборки: обычный JS, библиотеки marked и DOMPurify лежат в static/vendor. */
+(() => {
+  "use strict";
+
+  // ------------------------------------------------------------ утилиты
+  const $app = document.getElementById("app");
+  const S = {
+    me: null, agents: [], engines: [], departments: {}, defaultEngine: "", projects: [], chats: [],
+    search: "", sideOpen: false, collapsed: false, current: null, running: null,
+    draft: { text: "", uploads: [], agent: "main-assistant", engine: null, project: null },
+    paidOk: new Set(),
+  };
+
+  function h(tag, attrs, ...kids) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k === "class") el.className = v;
+      else if (k === "style") el.setAttribute("style", v);
+      else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+      else if (k === "html") el.innerHTML = v;
+      else if (k in el && typeof v !== "string") el[k] = v;
+      else el.setAttribute(k, v === true ? "" : v);
+    }
+    for (const kid of kids.flat(Infinity)) {
+      if (kid === null || kid === undefined || kid === false) continue;
+      el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+    }
+    return el;
+  }
+
+  async function api(path, opts = {}) {
+    const init = { method: opts.method || "GET", headers: { "X-Myduet": "1" }, credentials: "same-origin" };
+    if (opts.body instanceof FormData) init.body = opts.body;
+    else if (opts.body !== undefined) { init.body = JSON.stringify(opts.body); init.headers["Content-Type"] = "application/json"; }
+    const r = await fetch(path, init);
+    if (r.status === 401 && !path.startsWith("/api/login")) { S.me = null; renderLogin(); throw new Error("Нужно войти"); }
+    if (opts.raw) return r;
+    const ct = r.headers.get("content-type") || "";
+    const data = ct.includes("json") ? await r.json() : await r.text();
+    if (!r.ok) throw new Error((data && data.detail) ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) : `Ошибка ${r.status}`);
+    return data;
+  }
+
+  function toast(text, ms = 2600) {
+    const t = h("div", { class: "toast" }, text);
+    document.body.append(t);
+    setTimeout(() => t.remove(), ms);
+  }
+
+  function dialog({ title, text, ok = "Да", cancel = "Отмена", danger = false, body = null }) {
+    return new Promise((resolve) => {
+      const close = (v) => { ov.remove(); resolve(v); };
+      const ov = h("div", { class: "overlay", onclick: (e) => { if (e.target === ov) close(false); } },
+        h("div", { class: "dialog" },
+          h("h3", {}, title), text ? h("p", {}, text) : null, body,
+          h("div", { class: "btn-row", style: "justify-content:flex-end" },
+            cancel ? h("button", { class: "btn", onclick: () => close(false) }, cancel) : null,
+            h("button", { class: "btn " + (danger ? "danger" : "primary"), onclick: () => close(true) }, ok))));
+      document.body.append(ov);
+    });
+  }
+
+  function md(text) {
+    const html = DOMPurify.sanitize(marked.parse(text || "", { gfm: true, breaks: true }), { ADD_ATTR: ["target"] });
+    const div = h("div", { class: "md", html });
+    div.querySelectorAll("pre").forEach((pre) => {
+      const b = h("button", { class: "copy-code", onclick: () => { navigator.clipboard.writeText(pre.innerText.replace(/Копировать$/, "")); b.textContent = "Скопировано"; setTimeout(() => (b.textContent = "Копировать"), 1500); } }, "Копировать");
+      pre.append(b);
+    });
+    div.querySelectorAll("a").forEach((a) => { a.target = "_blank"; a.rel = "noopener noreferrer"; });
+    return div;
+  }
+
+  const fmtSize = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + " МБ" : n > 1024 ? Math.round(n / 1024) + " КБ" : n + " Б";
+  const fmtDate = (ts) => new Date(ts * 1000).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  const agentById = (id) => S.agents.find((a) => a.id === id);
+  const engineById = (id) => S.engines.find((e) => e.id === (id || ""));
+  const engineLabel = (e) => !e ? "?" : e.label + (e.provider === "hermes" || e.provider === "claude-code" ? "" : e.free ? " · бесплатно" : ` · $${e.price_in}/$${e.price_out}`);
+
+  // ------------------------------------------------------------ вход
+  async function renderLogin() {
+    let warning = null;
+    try { warning = (await api("/api/setup")).warning; } catch (e) { /* ignore */ }
+    const err = h("div", { class: "err" });
+    const user = h("input", { autocomplete: "username", placeholder: "логин", value: "" });
+    const pass = h("input", { type: "password", autocomplete: "current-password", placeholder: "пароль" });
+    const submit = async (e) => {
+      e.preventDefault(); err.textContent = "";
+      try { await api("/api/login", { method: "POST", body: { username: user.value, password: pass.value } }); await boot(); }
+      catch (ex) { err.textContent = ex.message; }
+    };
+    $app.replaceChildren(h("div", { class: "login" },
+      h("form", { class: "box", onsubmit: submit },
+        h("div", { class: "logo" }, h("img", { src: "/static/icon.svg", alt: "" })),
+        h("h1", {}, "My Duet"),
+        warning ? h("div", { class: "notice warn" }, warning) : null,
+        h("div", { class: "field" }, h("label", {}, "Логин"), user),
+        h("div", { class: "field" }, h("label", {}, "Пароль"), pass),
+        err,
+        h("button", { class: "btn primary", style: "width:100%", type: "submit" }, "Войти"))));
+    user.focus();
+  }
+
+  // ------------------------------------------------------------ загрузка
+  async function boot() {
+    try {
+      const b = await api("/api/bootstrap");
+      Object.assign(S, { me: b.me, agents: b.agents, engines: b.engines, departments: b.departments,
+        defaultEngine: b.default_engine, projects: b.projects, registryMissing: b.registry_missing, myduetDir: b.myduet_dir });
+      if (S.draft.engine === null) S.draft.engine = b.default_engine;
+      await loadChats();
+      route();
+    } catch (e) {
+      if (e.message !== "Нужно войти") toast(e.message);
+    }
+  }
+
+  async function loadChats() {
+    S.chats = await api("/api/chats" + (S.search ? "?q=" + encodeURIComponent(S.search) : ""));
+  }
+
+  async function refreshProjects() { S.projects = await api("/api/projects"); }
+
+  window.addEventListener("hashchange", route);
+
+  function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
+
+  function route() {
+    if (!S.me) return;
+    S.sideOpen = false;
+    const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
+    const [a, b, c] = parts;
+    if (a === "chat" && b) return viewChat(b);
+    if (a === "projects") return viewProjects();
+    if (a === "project" && b) return viewProject(b);
+    if (a === "admin" && S.me.role === "admin") {
+      if (b === "agent" && c) return viewAgentEditor(c);
+      if (b === "skill" && c) return viewSkillEditor(c);
+      return viewAdmin(b || "tree");
+    }
+    if (a === "settings") return viewSettings();
+    return viewNew(b && a === "new" ? b : null);
+  }
+
+  // ------------------------------------------------------------ каркас
+  function shell(mainEl, active) {
+    const list = h("div", { class: "chat-list" });
+    const fill = () => {
+      list.replaceChildren(...(S.chats.length ? S.chats.map((c) => h("a", {
+        class: "chat-item" + (S.current && S.current.id === c.id ? " active" : ""), href: "#/chat/" + c.id,
+      }, c.pinned ? h("span", { class: "pin", title: "Закреплён" }, "●") : null, h("span", { class: "t" }, c.title),
+        c.project_name ? h("span", { class: "p" }, c.project_name) : null)) : [h("div", { class: "status-note", style: "padding:8px 10px" }, S.search ? "Ничего не нашёл" : "Чатов пока нет")]));
+    };
+    fill();
+    let tm;
+    const search = h("input", { placeholder: "Поиск по чатам", value: S.search, oninput: (e) => {
+      clearTimeout(tm); tm = setTimeout(async () => { S.search = e.target.value.trim(); await loadChats(); fill(); }, 250);
+    } });
+    const nav = (label, hash, key, icon) => h("button", { class: "nav-btn" + (active === key ? " active" : ""), onclick: () => go(hash) }, h("span", {}, icon), label);
+    const side = h("aside", { class: "side" },
+      h("div", { class: "side-top" },
+        h("div", { class: "brand" }, h("img", { src: "/static/icon.svg", alt: "" }), "My Duet"),
+        h("button", { class: "icon-btn", title: "Свернуть", onclick: () => { S.collapsed = !S.collapsed; shellEl.classList.toggle("collapsed", S.collapsed); } }, "⟨")),
+      h("div", { class: "side-nav" },
+        h("button", { class: "nav-btn primary", onclick: () => { S.draft.project = null; go("#/"); } }, "+ Новый чат"),
+        nav("Проекты", "#/projects", "projects", "▦"),
+        S.me.role === "admin" ? nav("Агенты и админка", "#/admin", "admin", "⚙") : null),
+      h("div", { class: "side-search" }, search),
+      h("div", { class: "side-label" }, "Недавние"),
+      list,
+      h("div", { class: "side-foot" },
+        h("div", { class: "avatar" }, (S.me.username || "?")[0]),
+        h("div", { class: "who" }, S.me.username, h("small", {}, S.me.role === "admin" ? "админ" : "пользователь")),
+        h("button", { class: "icon-btn", title: "Настройки", onclick: () => go("#/settings") }, "☰")));
+    const scrim = h("div", { class: "only-mobile", style: "position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.25);display:" + (S.sideOpen ? "block" : "none"), onclick: () => toggleSide(false) });
+    const shellEl = h("div", { class: "shell" + (S.collapsed ? " collapsed" : "") + (S.sideOpen ? " side-open" : "") }, side, scrim, mainEl);
+    function toggleSide(v) { S.sideOpen = v; shellEl.classList.toggle("side-open", v); scrim.style.display = v ? "block" : "none"; }
+    shellEl.toggleSide = toggleSide;
+    $app.replaceChildren(shellEl);
+    return shellEl;
+  }
+
+  function topbar(title, extra = [], bordered = false) {
+    return h("div", { class: "topbar" + (bordered ? " bordered" : "") },
+      h("button", { class: "icon-btn only-mobile", title: "Меню", onclick: () => document.querySelector(".shell").toggleSide(true) }, "☰"),
+      S.collapsed ? h("button", { class: "icon-btn", title: "Показать панель", onclick: () => { S.collapsed = false; document.querySelector(".shell").classList.remove("collapsed"); } }, "⟩") : null,
+      h("h1", {}, title), ...extra);
+  }
+
+  // ------------------------------------------------------------ выбор агента и модели
+  function agentSelect(value, onchange) {
+    const sel = h("select", { class: "pill-select", title: "Агент", onchange: (e) => onchange(e.target.value) });
+    const byDept = {};
+    for (const a of S.agents) (byDept[a.department] = byDept[a.department] || []).push(a);
+    for (const [dept, items] of Object.entries(byDept)) {
+      const g = h("optgroup", { label: S.departments[dept] || dept });
+      for (const a of items) g.append(h("option", { value: a.id, selected: a.id === value }, `${a.number}. ${a.title}`));
+      sel.append(g);
+    }
+    if (!S.agents.length) sel.append(h("option", { value: "main-assistant" }, "Главный ассистент"));
+    return sel;
+  }
+
+  function engineSelect(value, onchange) {
+    const sel = h("select", { class: "pill-select", title: "Модель" });
+    const GROUP_TITLES = { nvidia: "NVIDIA", claude: "Claude", gpt: "OpenAI (GPT)", other: "Другие" };
+    const groups = [["Hermes", (e) => e.provider === "hermes"], ["Claude Code (твоя подписка)", (e) => e.provider === "claude-code"]];
+    const seen = [];
+    for (const e of S.engines) if (e.provider !== "hermes" && e.provider !== "claude-code" && !e.restricted && !seen.includes(e.group || "other")) seen.push(e.group || "other");
+    for (const g of seen) groups.push([GROUP_TITLES[g] || g, (e) => e.provider !== "hermes" && e.provider !== "claude-code" && !e.restricted && (e.group || "other") === g]);
+    for (const [label, test] of groups) {
+      const items = S.engines.filter(test);
+      if (!items.length) continue;
+      const g = h("optgroup", { label });
+      for (const e of items) g.append(h("option", { value: e.id, selected: e.id === (value || ""), disabled: e.available === false, title: e.why_off || e.note || "" }, engineLabel(e) + (e.available === false ? " (выкл.)" : "")));
+      sel.append(g);
+    }
+    let prev = value || "";
+    sel.addEventListener("change", async (ev) => {
+      const e = engineById(ev.target.value);
+      if (e && !e.free && e.provider !== "hermes" && !S.paidOk.has(e.id)) {
+        const ok = await dialog({ title: "Платная модель", text: `${e.label}\nЦена: $${e.price_in} за 1 млн токенов на входе и $${e.price_out} на выходе. Деньги спишутся с баланса OpenRouter.\n${e.note || ""}`, ok: "Выбрать" });
+        if (!ok) { sel.value = prev; return; }
+        S.paidOk.add(e.id);
+      }
+      if (e && e.provider === "claude-code" && !S.paidOk.has(e.id)) {
+        await dialog({ title: "Claude Code по твоей подписке", text: "Ответы пойдут через программу Claude Code на этом компьютере, под твоим собственным входом. Расходуются лимиты твоей подписки Claude. Приложение твой вход и токены не трогает.", ok: "Понятно", cancel: null });
+        S.paidOk.add(e.id);
+      }
+      prev = ev.target.value;
+      onchange(ev.target.value);
+    });
+    return sel;
+  }
+
+  // ------------------------------------------------------------ композер
+  function composer({ onSend, onStop, running, disabled, placeholder, uploads }) {
+    const chips = h("div", { class: "chips" });
+    const ta = h("textarea", { rows: 1, placeholder: placeholder || "Напиши сообщение…", value: S.draft.text });
+    const fileIn = h("input", { type: "file", multiple: true, class: "hidden" });
+    const sendBtn = h("button", { class: "send-btn" + (running ? " stop" : ""), title: running ? "Стоп" : "Отправить (Enter)" }, running ? "■" : "↑");
+    const autosize = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 260) + "px"; };
+    const drawChips = () => {
+      chips.replaceChildren(...uploads.map((u, i) => h("span", { class: "chip" }, (u.is_image ? "🖼 " : "📄 ") + u.name, u.pending ? " …" : "",
+        h("button", { title: "Убрать", onclick: () => { uploads.splice(i, 1); drawChips(); } }, "✕"))));
+      chips.classList.toggle("hidden", !uploads.length);
+      sync();
+    };
+    const sync = () => { sendBtn.disabled = !running && (disabled || (!ta.value.trim() && !uploads.length) || uploads.some((u) => u.pending)); };
+    const addFiles = async (list) => {
+      for (const f of list) {
+        const item = { name: f.name, pending: true, is_image: /^image\//.test(f.type) };
+        uploads.push(item); drawChips();
+        try {
+          const fd = new FormData(); fd.append("upload", f);
+          Object.assign(item, await api("/api/uploads", { method: "POST", body: fd }), { pending: false });
+        } catch (e) { uploads.splice(uploads.indexOf(item), 1); toast(e.message); }
+        drawChips();
+      }
+    };
+    const send = () => {
+      if (running) return onStop();
+      if (sendBtn.disabled) return;
+      const text = ta.value.trim();
+      const ids = uploads.filter((u) => u.id).map((u) => u.id);
+      const atts = uploads.slice();
+      ta.value = ""; S.draft.text = ""; uploads.length = 0; drawChips(); autosize();
+      onSend(text, ids, atts);
+    };
+    ta.addEventListener("input", () => { S.draft.text = ta.value; autosize(); sync(); });
+    ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && window.innerWidth > 820) { e.preventDefault(); send(); } });
+    ta.addEventListener("paste", (e) => { const fs = [...(e.clipboardData?.files || [])]; if (fs.length) { e.preventDefault(); addFiles(fs); } });
+    fileIn.addEventListener("change", () => { addFiles([...fileIn.files]); fileIn.value = ""; });
+    sendBtn.addEventListener("click", send);
+    const box = h("div", { class: "composer" }, chips, ta,
+      h("div", { class: "row" },
+        h("button", { class: "icon-btn", title: "Прикрепить файл", onclick: () => fileIn.click() }, "📎"), fileIn,
+        h("span", { class: "slot-a" }), h("span", { class: "slot-b" }), h("span", { class: "slot-c" }),
+        h("span", { class: "grow" }), sendBtn));
+    box.addFiles = addFiles;
+    box.focus = () => setTimeout(() => ta.focus(), 30);
+    drawChips(); setTimeout(autosize, 0);
+    return box;
+  }
+
+  function enableDrop(target, box) {
+    let hint = null, depth = 0;
+    target.addEventListener("dragenter", (e) => { if (![...e.dataTransfer.types].includes("Files")) return; depth++; if (!hint) { hint = h("div", { class: "drop-hint" }, "Отпусти, чтобы прикрепить"); document.body.append(hint); } });
+    target.addEventListener("dragleave", () => { if (--depth <= 0 && hint) { hint.remove(); hint = null; depth = 0; } });
+    target.addEventListener("dragover", (e) => e.preventDefault());
+    target.addEventListener("drop", (e) => { e.preventDefault(); depth = 0; if (hint) { hint.remove(); hint = null; } box.addFiles([...e.dataTransfer.files]); });
+  }
+
+  // ------------------------------------------------------------ новый чат
+  function viewNew(projectId) {
+    S.current = null;
+    if (projectId) S.draft.project = projectId;
+    const project = S.projects.find((p) => p.id === S.draft.project);
+    const uploads = S.draft.uploads;
+    const hour = new Date().getHours();
+    const hello = hour < 5 ? "Доброй ночи" : hour < 12 ? "Доброе утро" : hour < 18 ? "Добрый день" : "Добрый вечер";
+    const box = composer({ uploads, placeholder: "Чем займёмся?", onSend: async (text, ids, atts) => {
+      try {
+        const chat = await api("/api/chats", { method: "POST", body: { agent_id: S.draft.agent, engine_id: S.draft.engine || "", project_id: S.draft.project } });
+        S.pendingSend = { text, ids, atts };
+        S.draft.project = null;
+        go("#/chat/" + chat.id);
+      } catch (e) { toast(e.message); }
+    } });
+    box.querySelector(".slot-a").append(agentSelect(S.draft.agent, (v) => (S.draft.agent = v)));
+    box.querySelector(".slot-b").append(engineSelect(S.draft.engine, (v) => (S.draft.engine = v)));
+    if (project) box.querySelector(".slot-c").append(h("span", { class: "project-tag" }, "▦ " + project.name));
+    const starters = [
+      ["Разбери задачу", "Помоги разложить мою задачу на шаги и сроки: "],
+      ["Пост для LinkedIn", "Напиши пост для LinkedIn на азербайджанском про "],
+      ["Отчёт по рекламе", "Сделай отчёт клиенту по таргету за прошлую неделю"],
+      ["Сценарий рилса", "Придумай сценарий рилса на 30 секунд для моего магазина про "],
+    ];
+    const main = h("main", { class: "main" },
+      topbar("", [], false),
+      h("div", { class: "scroll" }, h("div", { class: "wrap welcome" },
+        h("h2", {}, `${hello}, ${S.me.username[0].toUpperCase() + S.me.username.slice(1)}`),
+        h("p", { class: "sub" }, project ? `Новый чат в проекте «${project.name}»` : "Выбери агента и модель внизу или просто пиши главному."),
+        S.registryMissing ? h("div", { class: "notice warn" }, `Не нашёл набор агентов (registry.json) в папке ${S.myduetDir}. Проверь MYDUET_DIR в .env.`) : null,
+        box,
+        h("div", { class: "starter-grid" }, starters.map(([t, p]) => h("button", { class: "starter", onclick: () => { const ta = box.querySelector("textarea"); ta.value = p; S.draft.text = p; ta.dispatchEvent(new Event("input")); ta.focus(); } }, h("b", {}, t), p.slice(0, 60) + "…"))))));
+    const sh = shell(main, "new");
+    enableDrop(main, box);
+    box.focus();
+    return sh;
+  }
+
+  // ------------------------------------------------------------ чат
+  async function viewChat(id) {
+    let chat;
+    try { chat = await api("/api/chats/" + id); } catch (e) { toast(e.message); return go("#/"); }
+    S.current = chat;
+    const project = S.projects.find((p) => p.id === chat.project_id);
+    const list = h("div", { class: "messages" });
+    const scroller = h("div", { class: "scroll" }, h("div", { class: "wrap" }, list));
+    const uploads = [];
+    let running = !!chat.running;
+    let stickBottom = true;
+    scroller.addEventListener("scroll", () => { stickBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80; });
+    const toBottom = (force) => { if (force || stickBottom) scroller.scrollTop = scroller.scrollHeight; };
+
+    const drawAll = () => {
+      list.replaceChildren(...chat.messages.map((m, i) => msgView(m, i === chat.messages.length - 1)));
+      if (!chat.messages.length) list.append(h("div", { class: "status-note", style: "text-align:center" }, "Напиши первое сообщение"));
+    };
+
+    // Шаги инструментов: по умолчанию свёрнуты, разворачиваются по клику.
+    // «running» и следующий «completed» одного инструмента показываем одной строкой.
+    const toolsOpen = new Set();
+    function toolsView(tools, msgId) {
+      if (!tools || !tools.length) return null;
+      const steps = [];
+      for (const t of tools) {
+        const last = steps[steps.length - 1];
+        if (last && last.name === t.name && last.detail === "running" && t.detail && t.detail !== "running") last.detail = t.detail;
+        else steps.push({ name: t.name, detail: t.detail });
+      }
+      const cur = steps[steps.length - 1];
+      const open = toolsOpen.has(msgId);
+      const el = h("details", { class: "tools", open },
+        h("summary", {}, h("span", { class: "tools-arrow" }, "▸"), "🔧 Шагов: " + steps.length + " · " + cur.name + (cur.detail === "running" ? " …" : "")),
+        h("ol", {}, steps.map((t) => h("li", {}, h("b", {}, t.name), t.detail ? " — " + t.detail : ""))));
+      el.addEventListener("toggle", () => { if (el.open) toolsOpen.add(msgId); else toolsOpen.delete(msgId); });
+      return el;
+    }
+
+    function msgView(m, isLast) {
+      if (m.role === "user") {
+        return h("div", { class: "msg user" },
+          m.attachments && m.attachments.length ? h("div", { class: "atts" }, m.attachments.map((a) => h("a", { class: "att", href: "/api/uploads/" + a.id, target: "_blank" },
+            a.is_image ? h("img", { src: "/api/uploads/" + a.id, alt: a.name }) : "📄", a.name))) : null,
+          m.content ? h("div", { class: "bubble" }, m.content) : null,
+          h("div", { class: "msg-actions" }, h("button", { onclick: () => { navigator.clipboard.writeText(m.content); toast("Скопировано"); } }, "Копировать")));
+      }
+      const ag = agentById(m.agent_id), en = engineById(m.engine_id);
+      const body = m.content ? md(m.content) : (m.status === "streaming" ? h("div", { class: "thinking" }, h("i"), h("i"), h("i")) : h("div", { class: "status-note" }, m.status === "stopped" ? "Остановлено" : "Пустой ответ"));
+      const el = h("div", { class: "msg assistant", "data-id": m.id },
+        h("div", { class: "who-line" }, h("img", { class: "dot", src: "/static/icon.svg", alt: "" }), (ag ? ag.title : m.agent_id), h("span", { class: "status-note" }, en ? "· " + en.label : "")),
+        toolsView(m.tools, m.id),
+        body,
+        m.status === "stopped" ? h("div", { class: "status-note" }, "Ответ остановлен") : null,
+        m.status !== "streaming" ? h("div", { class: "msg-actions" },
+          h("button", { onclick: () => { navigator.clipboard.writeText(m.content); toast("Скопировано"); } }, "Копировать"),
+          isLast ? h("button", { onclick: () => sendMsg("", [], [], true) }, "Ответить заново") : null) : null);
+      return el;
+    }
+
+    async function sendMsg(text, ids, atts, retry = false) {
+      if (running) return;
+      if (!retry) chat.messages.push({ id: "tmp" + Date.now(), role: "user", content: text, attachments: atts.map((a) => ({ id: a.id, name: a.name, is_image: a.is_image })) });
+      else if (chat.messages.length && chat.messages[chat.messages.length - 1].role === "assistant") chat.messages.pop();
+      const live = { id: "live", role: "assistant", content: "", tools: [], status: "streaming", agent_id: chat.agent_id, engine_id: chat.engine_id };
+      chat.messages.push(live);
+      setRunning(true); drawAll(); toBottom(true);
+      let liveEl = list.lastChild;
+      const redraw = () => { const fresh = msgView(live, true); if (live.content) fresh.querySelector(".md")?.classList.add("cursor"); liveEl.replaceWith(fresh); liveEl = fresh; toBottom(); };
+      let pending = false;
+      const schedule = () => { if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; redraw(); }); } };
+      try {
+        const r = await api(`/api/chats/${chat.id}/send`, { method: "POST", body: { content: text, upload_ids: ids, retry }, raw: true });
+        if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.detail || "Ошибка " + r.status); }
+        const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let nl;
+          while ((nl = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+            if (!line.trim()) continue;
+            const ev = JSON.parse(line);
+            if (ev.type === "delta") live.content += ev.text;
+            else if (ev.type === "tool") live.tools.push(ev);
+            else if (ev.type === "error") live.error = ev.message;
+            else if (ev.type === "end") live.status = ev.status;
+            schedule();
+          }
+        }
+      } catch (e) {
+        live.status = "error"; live.content += (live.content ? "\n\n" : "") + "⚠️ " + e.message;
+      }
+      setRunning(false);
+      await reload();
+      loadChats().then(refreshSideList);
+    }
+
+    async function reload() {
+      try { chat = await api("/api/chats/" + chat.id); S.current = chat; } catch (e) { /* ignore */ }
+      titleEl.textContent = chat.title;
+      drawAll(); toBottom();
+    }
+
+    let box;
+    function setRunning(v) {
+      running = v;
+      const fresh = buildComposer();
+      box.replaceWith(fresh); box = fresh;
+      if (!v) box.focus();
+    }
+    function buildComposer() {
+      const b = composer({ uploads, running, onStop: async () => { await api(`/api/chats/${chat.id}/stop`, { method: "POST" }).catch(() => {}); }, onSend: (t, ids, atts) => sendMsg(t, ids, atts) });
+      b.querySelector(".slot-a").append(agentSelect(chat.agent_id, async (v) => { chat = Object.assign(chat, await api("/api/chats/" + chat.id, { method: "PATCH", body: { agent_id: v } })); toast("Агент: " + (agentById(v)?.title || v)); }));
+      b.querySelector(".slot-b").append(engineSelect(chat.engine_id, async (v) => {
+        try { Object.assign(chat, await api("/api/chats/" + chat.id, { method: "PATCH", body: { engine_id: v } })); toast("Модель: " + (engineById(v)?.label || v)); }
+        catch (e) { toast(e.message); }
+      }));
+      if (project) b.querySelector(".slot-c").append(h("a", { class: "project-tag", href: "#/project/" + project.id, style: "text-decoration:none" }, "▦ " + project.name));
+      return b;
+    }
+    box = buildComposer();
+
+    const titleEl = h("span", {}, chat.title);
+    const menu = h("button", { class: "icon-btn", title: "Действия", onclick: () => chatMenu(chat) }, "⋯");
+    const main = h("main", { class: "main" },
+      topbar("", [menu], true), scroller,
+      h("div", { class: "composer-zone" }, h("div", { class: "wrap" }, box, h("div", { class: "hint" }, "ИИ может ошибаться. Проверяй важное."))));
+    main.querySelector(".topbar h1").append(titleEl);
+    shell(main, "chat");
+    enableDrop(main, { addFiles: (fs) => box.addFiles(fs) });
+    drawAll(); toBottom(true);
+
+    if (S.pendingSend) { const p = S.pendingSend; S.pendingSend = null; sendMsg(p.text, p.ids, p.atts); }
+    else if (running) {
+      // ответ ещё пишется (например, вкладку обновили): подтягиваем сохранённый текст
+      const poll = setInterval(async () => {
+        if (S.current !== chat && S.current?.id !== chat.id) return clearInterval(poll);
+        await reload();
+        if (!chat.running) { clearInterval(poll); setRunning(false); }
+      }, 2000);
+    } else box.focus();
+  }
+
+  function refreshSideList() {
+    const list = document.querySelector(".chat-list");
+    if (!list) return;
+    list.replaceChildren(...S.chats.map((c) => h("a", { class: "chat-item" + (S.current && S.current.id === c.id ? " active" : ""), href: "#/chat/" + c.id },
+      c.pinned ? h("span", { class: "pin" }, "●") : null, h("span", { class: "t" }, c.title), c.project_name ? h("span", { class: "p" }, c.project_name) : null)));
+  }
+
+  async function chatMenu(chat) {
+    const title = h("input", { value: chat.title });
+    const proj = h("select", {}, h("option", { value: "" }, "— без проекта —"), S.projects.map((p) => h("option", { value: p.id, selected: p.id === chat.project_id }, p.name)));
+    const pin = h("input", { type: "checkbox", checked: !!chat.pinned });
+    const del = h("button", { class: "btn danger small", onclick: async () => {
+      document.querySelector(".overlay")?.remove();
+      if (await dialog({ title: "Удалить чат?", text: `«${chat.title}» удалится вместе с историей.`, ok: "Удалить", danger: true })) {
+        await api("/api/chats/" + chat.id, { method: "DELETE" }); await loadChats(); go("#/");
+      }
+    } }, "Удалить чат");
+    const ok = await dialog({ title: "Чат", ok: "Сохранить", body: h("div", {},
+      h("div", { class: "field" }, h("label", {}, "Название"), title),
+      h("div", { class: "field" }, h("label", {}, "Проект"), proj, h("small", {}, "В проекте ИИ видит инструкции и файлы проекта.")),
+      h("label", { style: "display:flex;gap:8px;align-items:center;margin-bottom:14px" }, pin, "Закрепить вверху списка"),
+      del) });
+    if (!ok) return;
+    await api("/api/chats/" + chat.id, { method: "PATCH", body: { title: title.value, project_id: proj.value, pinned: pin.checked } });
+    await loadChats(); route();
+  }
+
+  // ------------------------------------------------------------ проекты
+  async function viewProjects() {
+    S.current = null;
+    await refreshProjects();
+    const create = async () => {
+      const name = h("input", { placeholder: "Например: Реклама магазина" });
+      const desc = h("input", { placeholder: "Коротко, о чём проект" });
+      if (!(await dialog({ title: "Новый проект", ok: "Создать", body: h("div", {}, h("div", { class: "field" }, h("label", {}, "Название"), name), h("div", { class: "field" }, h("label", {}, "Описание"), desc)) }))) return;
+      const p = await api("/api/projects", { method: "POST", body: { name: name.value, description: desc.value } });
+      await refreshProjects(); go("#/project/" + p.id);
+    };
+    const main = h("main", { class: "main" }, topbar("Проекты", [h("button", { class: "btn primary small", onclick: create }, "+ Новый проект")]),
+      h("div", { class: "scroll" }, h("div", { class: "wrap page" },
+        h("h2", {}, "Проекты"),
+        h("p", { class: "lead" }, "Проект собирает чаты, инструкции и файлы по одной теме. В чатах проекта ИИ читает его файлы."),
+        S.projects.length ? h("div", { class: "grid" }, S.projects.map((p) => h("div", { class: "card click", onclick: () => go("#/project/" + p.id) },
+          h("h3", {}, p.name), h("div", { class: "meta" }, p.description || "Без описания"),
+          h("div", { class: "meta", style: "margin-top:8px" }, `${p.chats} чатов · ${p.files} файлов · ${fmtDate(p.updated_at)}`))))
+          : h("div", { class: "notice" }, "Проектов пока нет. Создай первый, например «Курс по ИИ» или «Реклама магазина»."))));
+    shell(main, "projects");
+  }
+
+  async function viewProject(id) {
+    S.current = null;
+    let p;
+    try { p = await api("/api/projects/" + id); } catch (e) { toast(e.message); return go("#/projects"); }
+    const name = h("input", { value: p.name });
+    const desc = h("input", { value: p.description });
+    const instr = h("textarea", { rows: 7, placeholder: "Например: отвечай на азербайджанском, бюджеты в манатах, клиент — кофейня…" }, p.instructions);
+    instr.value = p.instructions;
+    const save = async () => { await api("/api/projects/" + id, { method: "PATCH", body: { name: name.value, description: desc.value, instructions: instr.value } }); await refreshProjects(); toast("Сохранено"); };
+    const fileIn = h("input", { type: "file", multiple: true, class: "hidden" });
+    const upload = async (fs) => {
+      if (!fs.length) return;
+      const fd = new FormData(); for (const f of fs) fd.append("upload", f);
+      toast("Загружаю…", 1200);
+      try { await api(`/api/projects/${id}/files`, { method: "POST", body: fd }); viewProject(id); } catch (e) { toast(e.message); }
+    };
+    fileIn.addEventListener("change", () => upload([...fileIn.files]));
+    const files = h("div", { class: "list" }, p.files.length ? p.files.map((f) => h("div", { class: "list-row" },
+      h("span", {}, "📄"),
+      h("div", { class: "grow" }, h("a", { href: `/api/projects/${id}/files/${f.id}`, target: "_blank" }, f.name), h("div", { class: "sub" }, fmtSize(f.size) + (f.text_chars ? ` · ${f.text_chars.toLocaleString("ru-RU")} символов текста` : " · текст не извлекается, ИИ увидит только путь"))),
+      h("button", { class: "btn small danger", onclick: async () => { if (await dialog({ title: "Удалить файл?", text: f.name, ok: "Удалить", danger: true })) { await api(`/api/projects/${id}/files/${f.id}`, { method: "DELETE" }); viewProject(id); } } }, "Удалить")))
+      : h("div", { class: "list-row" }, h("div", { class: "sub" }, "Файлов нет. Перетащи сюда документы, таблицы, PDF или тексты.")));
+    const chats = h("div", { class: "list" }, p.chats.length ? p.chats.map((c) => h("a", { class: "list-row", href: "#/chat/" + c.id, style: "text-decoration:none;color:inherit" },
+      h("div", { class: "grow" }, c.title, h("div", { class: "sub" }, (agentById(c.agent_id)?.title || c.agent_id) + " · " + fmtDate(c.updated_at)))))
+      : h("div", { class: "list-row" }, h("div", { class: "sub" }, "Чатов в проекте пока нет.")));
+    const main = h("main", { class: "main" }, topbar(p.name, [
+      h("button", { class: "btn primary small", onclick: () => go("#/new/" + id) }, "+ Чат в проекте")]),
+      h("div", { class: "scroll" }, h("div", { class: "wrap page" },
+        h("h2", {}, p.name), h("p", { class: "lead" }, p.description || "Проект"),
+        h("div", { class: "card", style: "margin-bottom:18px" },
+          h("div", { class: "two" }, h("div", { class: "field" }, h("label", {}, "Название"), name), h("div", { class: "field" }, h("label", {}, "Описание"), desc)),
+          h("div", { class: "field" }, h("label", {}, "Инструкции проекта"), instr, h("small", {}, "ИИ получает их в каждом чате этого проекта.")),
+          h("div", { class: "btn-row" }, h("button", { class: "btn primary", onclick: save }, "Сохранить"),
+            h("button", { class: "btn danger", onclick: async () => { if (await dialog({ title: "Удалить проект?", text: "Удалятся его чаты и файлы.", ok: "Удалить", danger: true })) { await api("/api/projects/" + id, { method: "DELETE" }); await refreshProjects(); await loadChats(); go("#/projects"); } } }, "Удалить проект"))),
+        h("div", { class: "btn-row", style: "justify-content:space-between;margin:8px 0" }, h("h3", { style: "margin:0" }, "Файлы проекта"), h("button", { class: "btn small", onclick: () => fileIn.click() }, "+ Добавить файлы"), fileIn),
+        files,
+        h("p", { class: "status-note" }, "Папка на диске: " + p.folder),
+        h("h3", { style: "margin:22px 0 8px" }, "Чаты проекта"), chats)));
+    shell(main, "projects");
+    enableDrop(main, { addFiles: upload });
+  }
+
+  // ------------------------------------------------------------ настройки пользователя
+  function viewSettings() {
+    S.current = null;
+    const old = h("input", { type: "password", autocomplete: "current-password" });
+    const nw = h("input", { type: "password", autocomplete: "new-password" });
+    const main = h("main", { class: "main" }, topbar("Настройки"), h("div", { class: "scroll" }, h("div", { class: "wrap page" },
+      h("h2", {}, "Настройки"), h("p", { class: "lead" }, "Вход: " + S.me.username),
+      h("div", { class: "card", style: "max-width:420px" },
+        h("h3", {}, "Сменить пароль"),
+        h("div", { class: "field" }, h("label", {}, "Старый пароль"), old),
+        h("div", { class: "field" }, h("label", {}, "Новый пароль"), nw),
+        h("button", { class: "btn primary", onclick: async () => { try { await api("/api/me/password", { method: "POST", body: { old: old.value, new: nw.value } }); toast("Пароль сменён"); old.value = nw.value = ""; } catch (e) { toast(e.message); } } }, "Сменить")),
+      h("div", { style: "margin-top:18px" }, h("button", { class: "btn", onclick: async () => { await api("/api/logout", { method: "POST" }); S.me = null; renderLogin(); } }, "Выйти")))));
+    shell(main, "settings");
+  }
+
+  // ------------------------------------------------------------ админка
+  async function viewAdmin(tab) {
+    S.current = null;
+    const tabs = [["tree", "Схема"], ["agents", "Агенты"], ["skills", "Навыки"], ["models", "Модели"], ["status", "Состояние"], ["users", "Пользователи"]];
+    const content = h("div", {}, h("div", { class: "status-note" }, "Загружаю…"));
+    const main = h("main", { class: "main" }, topbar("Админка"), h("div", { class: "scroll" }, h("div", { class: "wrap page", style: "max-width:1000px" },
+      h("h2", {}, "Агенты и админка"),
+      h("p", { class: "lead" }, "Здесь ты добавляешь и улучшаешь агентов. Всё пишется в тот же набор файлов: " + S.myduetDir),
+      h("div", { class: "tabs" }, tabs.map(([k, t]) => h("button", { class: "tab" + (k === tab ? " active" : ""), onclick: () => go("#/admin/" + k) }, t))),
+      content)));
+    shell(main, "admin");
+    try {
+      await reloadBootstrap();
+      const fn = { tree: adminTree, agents: adminAgents, skills: adminSkills, models: adminModels, status: adminStatus, users: adminUsers }[tab] || adminTree;
+      content.replaceChildren(await fn());
+    } catch (e) { content.replaceChildren(h("div", { class: "notice bad" }, e.message)); }
+  }
+
+  async function reloadBootstrap() {
+    const b = await api("/api/bootstrap");
+    Object.assign(S, { agents: b.agents, engines: b.engines, departments: b.departments, defaultEngine: b.default_engine, registryMissing: b.registry_missing });
+  }
+
+  function node(a, root = false) {
+    return h("div", { class: "node" + (root ? " root" : ""), onclick: () => go("#/admin/agent/" + a.id), title: a.description },
+      h("div", { class: "n" }, a.number + " · " + a.id), h("div", { class: "t" }, a.title),
+      h("div", { class: "s" }, (a.skills || []).length + " навыков" + (a.engine ? " · модель: " + a.engine : "")));
+  }
+
+  function adminTree() {
+    const root = S.agents.find((a) => a.id === "main-assistant");
+    const others = S.agents.filter((a) => a.id !== "main-assistant");
+    const byDept = {};
+    for (const a of others) (byDept[a.department] = byDept[a.department] || []).push(a);
+    const deptBoxes = Object.entries(byDept).map(([dept, items]) => {
+      // внутри отдела: сначала те, кто подчиняется главному или людям вне отдела, под ними — их подчинённые
+      const ids = new Set(items.map((a) => a.id));
+      const tops = items.filter((a) => !a.lead || a.lead === "main-assistant" || !ids.has(a.lead));
+      const kidsOf = (id) => items.filter((a) => a.lead === id);
+      const branch = (a) => h("div", {}, node(a), kidsOf(a.id).length ? h("div", { class: "sub-kids", style: "margin-top:6px" }, kidsOf(a.id).map(branch)) : null);
+      return h("div", { class: "dept" }, h("h4", {}, h("span", {}, S.departments[dept] || dept), h("span", {}, items.length)),
+        h("div", { class: "kids" }, tops.map(branch)));
+    });
+    // подчинённые из других отделов (например, контент под маркетинг-директором) показываем с пометкой
+    return h("div", { class: "tree" },
+      h("div", { class: "btn-row", style: "justify-content:space-between" },
+        h("div", { class: "status-note" }, `${S.agents.length} агентов в ${Object.keys(byDept).length + (root ? 1 : 0)} отделах. Нажми на агента, чтобы открыть и изменить.`),
+        h("button", { class: "btn primary small", onclick: () => go("#/admin/agent/new") }, "+ Новый агент")),
+      root ? h("div", { class: "tree-root" }, node(root, true)) : h("div", { class: "notice warn" }, "Нет главного агента main-assistant"),
+      h("div", { class: "depts" }, deptBoxes),
+      h("p", { class: "status-note" }, "Руководитель показан над подчинёнными внутри отдела. Если руководитель в другом отделе (например, маркетинг-директор над контентом), это видно в карточке агента в поле «Руководитель»."));
+  }
+
+  function adminAgents() {
+    return h("div", {},
+      h("div", { class: "btn-row", style: "justify-content:flex-end;margin-bottom:10px" }, h("button", { class: "btn primary small", onclick: () => go("#/admin/agent/new") }, "+ Новый агент")),
+      h("div", { class: "list" }, S.agents.map((a) => h("div", { class: "list-row", style: "cursor:pointer", onclick: () => go("#/admin/agent/" + a.id) },
+        h("span", { class: "badge" }, a.number),
+        h("div", { class: "grow" }, h("b", {}, a.title), " ", h("span", { class: "status-note" }, a.id), h("div", { class: "sub" }, a.description)),
+        h("span", { class: "badge" }, S.departments[a.department] || a.department)))));
+  }
+
+  async function adminSkills() {
+    const skills = await api("/api/admin/skills");
+    return h("div", {},
+      h("div", { class: "btn-row", style: "justify-content:flex-end;margin-bottom:10px" }, h("button", { class: "btn primary small", onclick: () => go("#/admin/skill/new") }, "+ Новый навык")),
+      h("div", { class: "list" }, skills.map((s) => h("div", { class: "list-row", style: "cursor:pointer", onclick: () => go("#/admin/skill/" + s.id) },
+        h("div", { class: "grow" }, h("b", {}, s.id), h("div", { class: "sub" }, s.description)),
+        h("span", { class: "badge" + (s.used_by.length ? "" : " warn") }, s.used_by.length ? s.used_by.length + " аг." : "ни у кого")))));
+  }
+
+  function adminModels() {
+    const list = S.engines.filter((e) => e.provider !== "hermes");
+    const form = { id: h("input", { placeholder: "my-model" }), label: h("input", { placeholder: "Как показывать в списке" }),
+      provider: h("select", {}, ["openrouter", "nvidia", "ollama"].map((p) => h("option", { value: p }, p))),
+      model: h("input", { placeholder: "например qwen/qwen3-coder:free" }), price_in: h("input", { type: "number", step: "0.01", value: "0" }),
+      price_out: h("input", { type: "number", step: "0.01", value: "0" }), free: h("input", { type: "checkbox" }), note: h("input", {}) };
+    return h("div", {},
+      h("div", { class: "notice" }, "Модель по умолчанию для новых чатов — строка active в config/engine.yaml. В каждом чате модель можно сменить внизу. Чтобы модель по запросу работала в Hermes, в его config.yaml нужен provider; см. README."),
+      h("div", { class: "list" }, list.map((e) => h("div", { class: "list-row" },
+        h("div", { class: "grow" }, h("b", {}, e.label), " ", h("span", { class: "status-note" }, e.id), h("div", { class: "sub" }, `${e.provider} · ${e.model || "—"} · ${e.free ? "бесплатно" : "$" + e.price_in + "/$" + e.price_out + " за 1 млн"}${e.note ? " · " + e.note : ""}`)),
+        e.available === false ? h("span", { class: "badge warn", title: e.why_off }, "выкл.") : null,
+        e.id === S.defaultEngine ? h("span", { class: "badge ok" }, "по умолчанию")
+          : h("button", { class: "btn small", disabled: e.available === false, onclick: async () => { try { await api("/api/admin/engines/active", { method: "POST", body: { id: e.id } }); toast("По умолчанию: " + e.label); viewAdmin("models"); } catch (ex) { toast(ex.message, 5000); } } }, "Сделать основной")))),
+      h("div", { class: "card", style: "margin-top:18px" }, h("h3", {}, "Добавить модель"),
+        h("div", { class: "two" }, h("div", { class: "field" }, h("label", {}, "id (латиницей)"), form.id), h("div", { class: "field" }, h("label", {}, "Название"), form.label)),
+        h("div", { class: "two" }, h("div", { class: "field" }, h("label", {}, "Провайдер"), form.provider), h("div", { class: "field" }, h("label", {}, "id модели у провайдера"), form.model)),
+        h("div", { class: "two" }, h("div", { class: "field" }, h("label", {}, "Цена вход, $ за 1 млн"), form.price_in), h("div", { class: "field" }, h("label", {}, "Цена выход, $ за 1 млн"), form.price_out)),
+        h("label", { style: "display:flex;gap:8px;align-items:center;margin-bottom:12px" }, form.free, "Бесплатная"),
+        h("div", { class: "field" }, h("label", {}, "Заметка"), form.note),
+        h("button", { class: "btn primary", onclick: async () => {
+          try { await api("/api/admin/engines", { method: "POST", body: { id: form.id.value, label: form.label.value, provider: form.provider.value, model: form.model.value, price_in: +form.price_in.value, price_out: +form.price_out.value, free: form.free.checked, note: form.note.value } }); toast("Модель добавлена"); viewAdmin("models"); }
+          catch (e) { toast(e.message, 6000); }
+        } }, "Добавить")));
+  }
+
+  async function adminStatus() {
+    const s = await api("/api/admin/status");
+    const log = h("pre", { class: "log" }, s.registry.log);
+    const row = (title, ok, text) => h("div", { class: "list-row" }, h("div", { class: "grow" }, h("b", {}, title), h("div", { class: "sub" }, text)), h("span", { class: "badge " + (ok ? "ok" : "bad") }, ok ? "работает" : "нет"));
+    const cc = s.claude_code;
+    return h("div", {},
+      h("div", { class: "list" },
+        row("Hermes", s.hermes.ok, `${s.hermes.url} · режим ${s.hermes.mode}` + (s.hermes.error ? " · " + s.hermes.error : "") + (s.hermes.key_problem ? " · ключ не подходит" : "")),
+        row("Claude Code (подписка)", cc.enabled && cc.found, !cc.enabled ? "Выключен (CLAUDE_CODE_ENABLED=false)" : cc.found ? `${cc.path} · ${cc.version || ""}` : "Программа claude не найдена"),
+        row("Набор агентов", s.registry.ok, s.registry.dir)),
+      h("h3", { style: "margin:18px 0 6px" }, "Проверка набора"), log,
+      h("div", { class: "btn-row" },
+        h("button", { class: "btn", onclick: async () => { try { const r = await api("/api/admin/rebuild", { method: "POST" }); log.textContent = r.log; toast("Реестр пересобран"); } catch (e) { log.textContent = e.message; } } }, "Пересобрать реестр"),
+        h("button", { class: "btn", disabled: !s.skills_sync_dir, title: s.skills_sync_dir || "Впиши HERMES_SKILLS_DIR в .env", onclick: async () => { try { const r = await api("/api/admin/sync-skills", { method: "POST" }); toast(`Скопировано навыков: ${r.copied} → ${r.to}`, 5000); } catch (e) { toast(e.message, 5000); } } }, "Отправить навыки в Hermes")),
+      s.hermes.capabilities ? h("details", { style: "margin-top:14px" }, h("summary", {}, "Что умеет API Hermes"), h("pre", { class: "log" }, JSON.stringify(s.hermes.capabilities, null, 2))) : null);
+  }
+
+  async function adminUsers() {
+    const users = await api("/api/admin/users");
+    const u = h("input", { placeholder: "логин" }), p = h("input", { type: "password", placeholder: "пароль, от 8 символов" });
+    const role = h("select", {}, h("option", { value: "user" }, "пользователь"), h("option", { value: "admin" }, "админ"));
+    return h("div", {},
+      h("div", { class: "notice" }, "Другие пользователи видят только свои чаты и проекты. Claude Code по подписке доступен только админу: подписка твоя, и Anthropic не разрешает пускать через неё других людей."),
+      h("div", { class: "list" }, users.map((x) => h("div", { class: "list-row" }, h("div", { class: "grow" }, h("b", {}, x.username), h("div", { class: "sub" }, x.role === "admin" ? "админ" : "пользователь")),
+        x.id !== S.me.id ? h("button", { class: "btn small danger", onclick: async () => { if (await dialog({ title: "Удалить пользователя?", text: x.username + " и все его чаты.", ok: "Удалить", danger: true })) { await api("/api/admin/users/" + x.id, { method: "DELETE" }); viewAdmin("users"); } } }, "Удалить") : h("span", { class: "badge ok" }, "это ты")))),
+      h("div", { class: "card", style: "margin-top:16px;max-width:520px" }, h("h3", {}, "Добавить пользователя"),
+        h("div", { class: "field" }, u), h("div", { class: "field" }, p), h("div", { class: "field" }, role),
+        h("button", { class: "btn primary", onclick: async () => { try { await api("/api/admin/users", { method: "POST", body: { username: u.value, password: p.value, role: role.value } }); toast("Добавлен"); viewAdmin("users"); } catch (e) { toast(e.message); } } }, "Добавить")));
+  }
+
+  // ------------------------------------------------------------ редактор агента
+  async function viewAgentEditor(id) {
+    S.current = null;
+    await reloadBootstrap();
+    const isNew = id === "new";
+    let data = { header: { metadata: { department: "tasks", lead: "main-assistant", skills: [] } }, body: "", file: "" };
+    if (!isNew) { try { data = await api("/api/admin/agents/" + id); } catch (e) { toast(e.message); return go("#/admin/agents"); } }
+    const meta = data.header.metadata || {};
+    const skills = await api("/api/admin/skills");
+    const f = {
+      name: h("input", { value: isNew ? "" : data.header.name, disabled: !isNew, placeholder: "например seo-specialist" }),
+      title: h("input", { value: meta.title || "", placeholder: "например SEO-специалист" }),
+      description: h("textarea", { rows: 3, placeholder: "Что делает и когда его звать. По этой строке главный решает, кому отдать работу." }),
+      department: h("select", {}, Object.entries(S.departments).map(([k, v]) => h("option", { value: k, selected: k === meta.department }, v))),
+      lead: h("select", {}, h("option", { value: "" }, "— нет —"), S.agents.filter((a) => a.id !== id).map((a) => h("option", { value: a.id, selected: a.id === (meta.lead || "") }, `${a.number}. ${a.title}`))),
+      engine: h("select", {}, h("option", { value: "" }, "как у всех (по умолчанию)"), S.engines.filter((e) => e.provider !== "hermes" && !e.restricted).map((e) => h("option", { value: e.id, selected: e.id === meta.engine }, e.label))),
+      body: h("textarea", { class: "code", spellcheck: false }),
+    };
+    f.description.value = data.header.description || "";
+    f.body.value = isNew ? "# Агент. Название\n\n> Подагент. Подчиняется главному ассистенту.\n\n## Роль\n\nКто он и за что отвечает.\n\n## Вход и выход\n\n- **Вход:** что главный передаёт в брифе.\n- **Выход:** что агент возвращает (Статус / Итог / Файлы / Не проверено / Вопрос).\n\n## Как работает\n\n1. Шаг.\n2. Шаг.\n3. Готово, когда: …\n\n## Правила\n\n- Не пишет Джавиду сам, не делает необратимых шагов без его «да».\n" : data.body;
+    const picked = new Set(meta.skills || []);
+    const skillBox = h("div", { style: "display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:4px;max-height:260px;overflow:auto;border:1px solid var(--line);border-radius:10px;padding:8px" },
+      skills.map((s) => h("label", { title: s.description, style: "display:flex;gap:6px;align-items:flex-start;font-size:13px" },
+        h("input", { type: "checkbox", checked: picked.has(s.id), onchange: (e) => e.target.checked ? picked.add(s.id) : picked.delete(s.id) }), s.id)));
+    const out = h("pre", { class: "log hidden" });
+    const save = async () => {
+      out.classList.add("hidden");
+      const body = { name: isNew ? f.name.value.trim() : id, title: f.title.value, description: f.description.value, department: f.department.value,
+        lead: f.lead.value || null, skills: [...picked], engine: f.engine.value, body: f.body.value };
+      try {
+        const r = await api(isNew ? "/api/admin/agents" : "/api/admin/agents/" + id, { method: isNew ? "POST" : "PUT", body });
+        toast("Сохранено, реестр пересобран"); await reloadBootstrap();
+        if (isNew) go("#/admin/agent/" + r.id); else viewAgentEditor(id);
+      } catch (e) { out.textContent = e.message; out.classList.remove("hidden"); }
+    };
+    const hist = isNew ? null : await api("/api/admin/history?file=" + encodeURIComponent(data.file)).catch(() => []);
+    const main = h("main", { class: "main" }, topbar(isNew ? "Новый агент" : meta.title || id, [h("button", { class: "btn small", onclick: () => go("#/admin/tree") }, "← Схема")]),
+      h("div", { class: "scroll" }, h("div", { class: "wrap page", style: "max-width:900px" },
+        h("h2", {}, isNew ? "Новый агент" : `${meta.number}. ${meta.title}`),
+        h("p", { class: "lead" }, isNew ? "Заполни поля и правила. Номер и версия поставятся сами." : `${data.file} · версия ${meta.version || 1}`),
+        h("div", { class: "two" }, h("div", { class: "field" }, h("label", {}, "Имя (id)"), f.name, h("small", {}, "Латиница и дефис. После создания не меняется.")), h("div", { class: "field" }, h("label", {}, "Название"), f.title)),
+        h("div", { class: "field" }, h("label", {}, "Описание"), f.description),
+        h("div", { class: "two" }, h("div", { class: "field" }, h("label", {}, "Отдел"), f.department), h("div", { class: "field" }, h("label", {}, "Руководитель"), f.lead, h("small", {}, "Кто ставит ему задачи: главный или руководитель отдела."))),
+        h("div", { class: "field" }, h("label", {}, "Своя модель"), f.engine, h("small", {}, "Обычно пусто. Например, проверяющему коду можно поставить более сильную модель.")),
+        h("div", { class: "field" }, h("label", {}, `Навыки (${picked.size})`), skillBox, h("small", {}, "Нужен хотя бы один.")),
+        h("div", { class: "field" }, h("label", {}, "Инструкция агента (Markdown)"), f.body, h("small", {}, "Нужен раздел «## Вход и выход». Старая версия сохранится в .history.")),
+        out,
+        h("div", { class: "btn-row" }, h("button", { class: "btn primary", onclick: save }, isNew ? "Создать агента" : "Сохранить"),
+          !isNew ? h("button", { class: "btn", onclick: async () => { const c = await api("/api/chats", { method: "POST", body: { agent_id: id, engine_id: S.defaultEngine } }); go("#/chat/" + c.id); } }, "Открыть чат с ним") : null,
+          !isNew && id !== "main-assistant" ? h("button", { class: "btn danger", onclick: async () => { if (await dialog({ title: "Убрать агента?", text: "Файл переедет в my-duet/.trash, его можно вернуть.", ok: "Убрать", danger: true })) { try { await api("/api/admin/agents/" + id, { method: "DELETE" }); await reloadBootstrap(); go("#/admin/tree"); } catch (e) { toast(e.message, 6000); } } } }, "Убрать") : null),
+        hist && hist.length ? historyBlock(data.file, hist, () => viewAgentEditor(id)) : null)));
+    shell(main, "admin");
+  }
+
+  function historyBlock(file, hist, after) {
+    return h("details", { style: "margin-top:22px" }, h("summary", {}, `Прошлые версии (${hist.length})`),
+      h("div", { class: "list", style: "margin-top:8px" }, hist.map((x) => h("div", { class: "list-row" },
+        h("div", { class: "grow" }, x.name, h("div", { class: "sub" }, fmtDate(x.saved_at))),
+        h("button", { class: "btn small", onclick: async () => { const r = await api("/api/admin/history/view?backup=" + encodeURIComponent(x.rel)); dialog({ title: x.name, body: h("pre", { class: "log", style: "max-height:60vh" }, r.text), ok: "Закрыть", cancel: null }); } }, "Посмотреть"),
+        h("button", { class: "btn small", onclick: async () => { if (await dialog({ title: "Вернуть эту версию?", text: "Текущая сохранится в истории.", ok: "Вернуть" })) { try { await api("/api/admin/restore", { method: "POST", body: { file, backup: x.rel } }); toast("Возвращено"); after(); } catch (e) { toast(e.message, 6000); } } } }, "Вернуть")))));
+  }
+
+  // ------------------------------------------------------------ редактор навыка
+  async function viewSkillEditor(id) {
+    S.current = null;
+    const isNew = id === "new";
+    let data = { header: { metadata: {} }, body: "", file: "" };
+    if (!isNew) { try { data = await api("/api/admin/skills/" + id); } catch (e) { toast(e.message); return go("#/admin/skills"); } }
+    const name = h("input", { value: isNew ? "" : id, disabled: !isNew, placeholder: "например price-check" });
+    const desc = h("textarea", { rows: 3, placeholder: "Что делает навык и когда его брать. Начни с действия: «Сделать…», «Разобрать…»." });
+    desc.value = data.header.description || "";
+    const body = h("textarea", { class: "code", spellcheck: false });
+    body.value = isNew ? "# Новый навык\n\n## Когда брать\n\n## Шаги\n\n1.\n2.\n3.\n\n## Готово, когда\n\n## Пример хорошего ответа\n\n## Типичные ошибки\n" : data.body;
+    const out = h("pre", { class: "log hidden" });
+    const usedBy = (data.header.metadata || {}).used_by || [];
+    const hist = isNew ? null : await api("/api/admin/history?file=" + encodeURIComponent(data.file)).catch(() => []);
+    const main = h("main", { class: "main" }, topbar(isNew ? "Новый навык" : id, [h("button", { class: "btn small", onclick: () => go("#/admin/skills") }, "← Навыки")]),
+      h("div", { class: "scroll" }, h("div", { class: "wrap page", style: "max-width:900px" },
+        h("h2", {}, isNew ? "Новый навык" : id),
+        h("p", { class: "lead" }, isNew ? "После создания отметь его у нужных агентов в их карточках." : `${data.file} · у агентов: ${usedBy.join(", ") || "ни у кого"}`),
+        h("div", { class: "field" }, h("label", {}, "Имя (id)"), name),
+        h("div", { class: "field" }, h("label", {}, "Описание"), desc),
+        h("div", { class: "field" }, h("label", {}, "Текст навыка (Markdown)"), body),
+        out,
+        h("div", { class: "btn-row" },
+          h("button", { class: "btn primary", onclick: async () => {
+            out.classList.add("hidden");
+            try { const r = await api(isNew ? "/api/admin/skills" : "/api/admin/skills/" + id, { method: isNew ? "POST" : "PUT", body: { name: isNew ? name.value.trim() : id, description: desc.value, body: body.value } }); toast("Сохранено"); go("#/admin/skill/" + r.id); if (!isNew) viewSkillEditor(id); }
+            catch (e) { out.textContent = e.message; out.classList.remove("hidden"); }
+          } }, isNew ? "Создать навык" : "Сохранить"),
+          !isNew ? h("button", { class: "btn danger", onclick: async () => { if (await dialog({ title: "Убрать навык?", text: "Папка переедет в my-duet/.trash.", ok: "Убрать", danger: true })) { try { await api("/api/admin/skills/" + id, { method: "DELETE" }); go("#/admin/skills"); } catch (e) { toast(e.message, 6000); } } } }, "Убрать") : null),
+        hist && hist.length ? historyBlock(data.file, hist, () => viewSkillEditor(id)) : null)));
+    shell(main, "admin");
+  }
+
+  // ------------------------------------------------------------ старт
+  boot();
+})();
