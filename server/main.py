@@ -11,7 +11,9 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import auth, brief, config, db, engines, files, registry, usage
+from . import auth, brief, config, db, engines, files, registry, runlog, usage
+
+runlog.setup()
 
 app = FastAPI(title="My Duet", docs_url=None, redoc_url=None, openapi_url=None)
 STATIC = config.APP_DIR / "static"
@@ -22,6 +24,8 @@ BG: set = set()  # фоновые задачи (утренняя сводка), 
 
 @app.on_event("startup")
 async def _start_brief():
+    runlog.info(f"=== My Duet запущен: папка {config.APP_DIR}, набор агентов {config.MYDUET_DIR}, режим {config.ENGINE_MODE}, "
+                f"Hermes {config.HERMES_URL}, Claude Code {'включён' if config.CLAUDE_CODE_ENABLED else 'выключен'}")
     t = asyncio.create_task(brief.scheduler())
     BG.add(t)
 
@@ -347,6 +351,8 @@ async def get_chat(cid: str, user=Depends(auth.current_user)):
     c = _chat(cid, user)
     c["messages"] = [_msg_out(m) for m in db.q("SELECT * FROM messages WHERE chat_id = ? ORDER BY created_at", (cid,))]
     c["running"] = cid in RUNS
+    if cid in RUNS and RUNS[cid].get("trace"):
+        c["run"] = RUNS[cid]["trace"].snapshot()
     return c
 
 
@@ -530,9 +536,22 @@ async def _publish(run: dict, event: dict) -> None:
         await q.put(event)
 
 
+async def _watchdog(run: dict) -> None:
+    """Пока идёт ответ: раз в HEARTBEAT_SEC говорим окну «ещё работаю, шаг такой-то», а в журнал пишем тишину."""
+    trace = run["trace"]
+    while True:
+        await asyncio.sleep(runlog.HEARTBEAT_SEC)
+        trace.check_stall()
+        await _publish(run, trace.snapshot())
+
+
 async def _run_chat(chat: dict, user: dict, msg_id: str, run: dict) -> None:
     history = db.q("SELECT * FROM messages WHERE chat_id = ? AND id != ? ORDER BY created_at", (chat["id"], msg_id))
     engine = registry.engine(chat["engine_id"]) or registry.engine("")
+    trace = run.get("trace") or runlog.RunLog(chat["id"], msg_id, user, engine)
+    run["trace"] = trace
+    trace.line(f"агент={chat.get('agent_id')} проект={chat.get('project_id') or '-'} сообщений в истории={len(history)}")
+    dog = asyncio.create_task(_watchdog(run))
     text, tools, status, error = "", [], "done", ""
     last_save = time.time()
     try:
@@ -546,9 +565,10 @@ async def _run_chat(chat: dict, user: dict, msg_id: str, run: dict) -> None:
                 attempt += 1
                 retry = False
                 stream = engines.claude_stream(_cc_prompt(chat, history, bool(resume_id)), _system_prompt(chat, user),
-                                               engine.get("model") or "", resume_id, cwd)
+                                               engine.get("model") or "", resume_id, cwd, trace=trace)
                 async for ev in stream:
                     if ev["type"] == "error" and ev["message"].startswith("RESUME_FAILED:") and attempt == 1 and not text:
+                        trace.line("старая сессия Claude Code не нашлась, начинаю новую")
                         resume_id = ""
                         db.ex("UPDATE chats SET cc_session_id = '' WHERE id = ?", (chat["id"],))
                         retry = True
@@ -561,17 +581,22 @@ async def _run_chat(chat: dict, user: dict, msg_id: str, run: dict) -> None:
                     break
         else:
             msgs = _openai_messages(chat, user, history)
-            async for ev in engines.hermes_stream(msgs, engine, chat["id"], user):
+            async for ev in engines.hermes_stream(msgs, engine, chat["id"], user, trace=trace):
                 text, tools, status, error = await _handle(ev, run, chat, text, tools, status, error)
                 if time.time() - last_save > 1.5:
                     _save_msg(msg_id, text, tools, "streaming")
                     last_save = time.time()
     except asyncio.CancelledError:
         status = "stopped"
+        trace.line(f"остановлено на шаге «{trace.step_name}»", 30)
     except Exception as exc:  # ответ не должен потеряться из-за ошибки
-        status, error = "error", str(exc)
+        status, error = "error", str(exc) or type(exc).__name__
+        trace.line(f"сбой: {type(exc).__name__}: {exc}", 40)
+        runlog.log.error(f"[{trace.id}] подробности сбоя", exc_info=True)
         await _publish(run, {"type": "error", "message": error})
     finally:
+        dog.cancel()
+        trace.finish(status, error)
         if status == "error" and error and error not in text:
             text = (text + "\n\n" if text else "") + f"⚠️ {error}"
         _save_msg(msg_id, text, tools, status)
@@ -586,6 +611,8 @@ async def _run_chat(chat: dict, user: dict, msg_id: str, run: dict) -> None:
 
 async def _handle(ev, run, chat, text, tools, status, error):
     t = ev["type"]
+    if run.get("trace"):
+        run["trace"].event(ev)
     if t == "delta":
         text += ev["text"]
     elif t == "tool":
@@ -653,13 +680,14 @@ async def send(cid: str, body: SendIn, user=Depends(auth.current_user)):
         (msg_id, cid, "assistant", "", chat["engine_id"], chat["agent_id"], "streaming", db.now() + 0.001),
     )
     queue: asyncio.Queue = asyncio.Queue()
-    run = {"queues": [queue]}
+    engine = registry.engine(chat["engine_id"]) or registry.engine("")
+    run = {"queues": [queue], "trace": runlog.RunLog(cid, msg_id, user, engine)}
     RUNS[cid] = run
     # Ответ считается в фоне: если закрыть вкладку, он всё равно допишется и сохранится.
     run["task"] = asyncio.create_task(_run_chat(chat, user, msg_id, run))
 
     async def stream():
-        yield json.dumps({"type": "start", "message_id": msg_id}) + "\n"
+        yield json.dumps({"type": "start", "message_id": msg_id, "run_id": run["trace"].id}) + "\n"
         try:
             while True:
                 ev = await queue.get()
@@ -679,6 +707,8 @@ async def stop(cid: str, user=Depends(auth.current_user)):
     _chat(cid, user)
     run = RUNS.get(cid)
     if run:
+        if run.get("trace"):
+            run["trace"].line(f"нажали «Стоп» (шаг «{run['trace'].step_name}», тишина {run['trace'].idle():.0f}s)", 30)
         run["task"].cancel()
     return {"ok": True}
 
@@ -930,6 +960,43 @@ async def admin_delete_user(uid: str, user=Depends(auth.admin_user)):
         raise HTTPException(400, "Себя удалить нельзя")
     db.ex("DELETE FROM users WHERE id = ?", (uid,))
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ журнал (логи)
+
+@app.get("/api/admin/logs")
+async def admin_logs(lines: int = 400, run: str = "", msg: str = "", level: str = "", user=Depends(auth.admin_user)):
+    out = await asyncio.to_thread(runlog.tail, lines, run.strip(), msg.strip(), level)
+    out["active"] = [dict(r["trace"].snapshot(), chat_id=cid) for cid, r in RUNS.items() if r.get("trace")]
+    return out
+
+
+@app.get("/api/admin/logs/download")
+async def admin_logs_download(user=Depends(auth.admin_user)):
+    out = await asyncio.to_thread(runlog.tail, 5000)
+    name = "my-duet-log-" + datetime.now().strftime("%Y%m%d-%H%M") + ".txt"
+    return StreamingResponse(
+        iter([out["text"].encode("utf-8")]), media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.post("/api/admin/logs/open")
+async def admin_logs_open(user=Depends(auth.admin_user)):
+    """Открыть папку с журналом в проводнике (только на этом компьютере, только Windows/macOS/Linux с рабочим столом)."""
+    runlog.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    import os
+    import subprocess
+    import sys
+    try:
+        if sys.platform == "win32":
+            os.startfile(str(runlog.LOG_DIR))  # noqa
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(runlog.LOG_DIR)])
+        else:
+            subprocess.Popen(["xdg-open", str(runlog.LOG_DIR)])
+    except Exception as exc:
+        raise HTTPException(400, f"Не получилось открыть папку: {exc}. Путь: {runlog.LOG_DIR}")
+    return {"ok": True, "dir": str(runlog.LOG_DIR)}
 
 
 # ------------------------------------------------------------------ интерфейс

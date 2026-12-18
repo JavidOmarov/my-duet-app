@@ -22,28 +22,39 @@ def self_update():
     import hashlib
     import subprocess
     if not os.path.isdir(os.path.join(HERE, ".git")):
-        return
+        return "обновление: папка не клон GitHub, пропускаю"
     no_window = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
     req = os.path.join(HERE, "requirements.txt")
     digest = lambda: hashlib.sha256(open(req, "rb").read()).hexdigest() if os.path.exists(req) else ""
     before = digest()
     try:
-        subprocess.run(["git", "pull", "--ff-only", "-q"], cwd=HERE, timeout=60,
-                       creationflags=no_window, capture_output=True)
-    except Exception:
-        return
+        r = subprocess.run(["git", "pull", "--ff-only", "-q"], cwd=HERE, timeout=60,
+                           creationflags=no_window, capture_output=True)
+        msg = f"обновление: git pull код {r.returncode}"
+        err = (r.stderr or b"").decode("utf-8", "replace").strip()
+        if err:
+            msg += " · " + err[:300]
+    except Exception as exc:
+        return f"обновление: git pull не сработал ({exc})"
     if digest() != before:
         try:
-            subprocess.run([sys.executable.replace("pythonw", "python"), "-m", "pip", "install", "-q", "-r", req],
-                           cwd=HERE, timeout=600, creationflags=no_window, capture_output=True)
-        except Exception:
-            pass
+            r = subprocess.run([sys.executable.replace("pythonw", "python"), "-m", "pip", "install", "-q", "-r", req],
+                               cwd=HERE, timeout=600, creationflags=no_window, capture_output=True)
+            msg += f"; pip install код {r.returncode}"
+        except Exception as exc:
+            msg += f"; pip install не сработал ({exc})"
+    return msg
 
 
 def fail(text):
     log = os.path.join(HERE, "desktop-error.log")
     with open(log, "w", encoding="utf-8") as f:
         f.write(text)
+    try:
+        from server import runlog
+        runlog.error("окно: программа не запустилась:\n" + text)
+    except Exception:
+        pass
     try:
         import ctypes
         ctypes.windll.user32.MessageBoxW(
@@ -53,12 +64,14 @@ def fail(text):
     sys.exit(1)
 
 
-self_update()
+UPDATE_NOTE = self_update()
 
 try:
     import uvicorn
     import webview
-    from server import config
+    from server import config, runlog
+
+    runlog.info("окно: " + (UPDATE_NOTE or "обновление: нет данных"))
 
     url = f"http://127.0.0.1:{config.APP_PORT}"
     server = uvicorn.Server(uvicorn.Config(
@@ -77,7 +90,9 @@ try:
         fail("Сервер не ответил за 30 секунд. Запусти run.bat и посмотри ошибку в окне.")
 
     webview.create_window("My Duet", url, width=1280, height=850, min_size=(800, 600))
+    runlog.info("окно: открываю окно My Duet")
     webview.start(private_mode=False, storage_path=os.path.join(str(config.DATA_DIR), "window"))
+    runlog.info("окно: закрыто, останавливаю сервер")
     server.should_exit = True
 except SystemExit:
     raise

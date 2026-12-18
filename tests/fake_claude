@@ -40,9 +40,15 @@ if resume == "gone-session":
     out({"type": "result", "subtype": "error_during_execution", "is_error": True,
          "result": "No conversation found with session ID: gone-session"})
     sys.exit(1)
+if "много stderr" in prompt:
+    # Много текста в stderr до ответа: приложение должно читать его на ходу, иначе процесс встанет.
+    for i in range(4000):
+        sys.stderr.write(f"debug line {i} " + "x" * 80 + "\n")
+    sys.stderr.flush()
 sid = resume or str(uuid.uuid4())
 out({"type": "system", "subtype": "init", "session_id": sid, "tools": ["Read"], "model": "opus"})
-out({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/tmp/x.md"}}]}, "parent_tool_use_id": None})
+out({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu_1", "name": "Read", "input": {"file_path": "/tmp/x.md"}}]}, "parent_tool_use_id": None})
+out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "содержимое файла"}]}, "parent_tool_use_id": None})
 text = f"Claude Code ответил. Продолжение: {'да' if resume else 'нет'}. Длина запроса: {len(prompt)}."
 for part in [text[:10], text[10:]]:
     out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": part}}, "parent_tool_use_id": None})

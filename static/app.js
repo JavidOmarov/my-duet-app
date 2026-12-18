@@ -79,6 +79,45 @@
   const fmtDate = (ts) => new Date(ts * 1000).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   const agentById = (id) => S.agents.find((a) => a.id === id);
   const engineById = (id) => S.engines.find((e) => e.id === (id || ""));
+  // ------------------------------------------------------------ «ещё работаю»: время ответа и текущий шаг
+  const fmtClock = (sec) => { sec = Math.max(0, Math.floor(sec)); return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0"); };
+  // info: { t0, step, stepT0, lastAt } (мс по часам браузера)
+  function runStatusEl(info) {
+    const el = h("div", { class: "run-status" });
+    el._info = info;
+    paintRunStatus(el);
+    return el;
+  }
+  function paintRunStatus(el) {
+    const i = el._info; if (!i) return;
+    const now = Date.now();
+    const idle = i.lastAt ? (now - i.lastAt) / 1000 : 0;
+    let t = "⏱ " + fmtClock((now - i.t0) / 1000);
+    if (i.step) t += " · сейчас: " + i.step + (i.stepT0 ? " (" + fmtClock((now - i.stepT0) / 1000) + ")" : "");
+    el.classList.toggle("stalled", idle >= 60);
+    if (idle >= 60) t += " · нет новостей от модели " + fmtClock(idle) + ". Если так и висит, нажми «Стоп» и пришли лог" + (i.runId ? " (ответ " + i.runId + ")" : "") + ": Админка → Логи";
+    el.textContent = t;
+  }
+  setInterval(() => document.querySelectorAll(".run-status").forEach(paintRunStatus), 1000);
+  // Снимок с сервера (heartbeat) -> info для строки статуса
+  function infoFromBeat(hb, base) {
+    const at = Date.now();
+    const i = base || {};
+    i.t0 = at - (hb.elapsed || 0) * 1000;
+    i.step = hb.step; i.stepT0 = at - (hb.step_elapsed || 0) * 1000;
+    i.lastAt = at - (hb.idle || 0) * 1000; i.runId = hb.run_id || i.runId;
+    return i;
+  }
+
+  async function showMsgLog(msgId) {
+    let r;
+    try { r = await api("/api/admin/logs?lines=2000&msg=" + encodeURIComponent(msgId)); } catch (e) { return toast(e.message, 5000); }
+    const text = r.text || "Для этого ответа строк в журнале нет (журнал появился в новой версии, старые ответы в нём не записаны).";
+    const pre = h("pre", { class: "log", style: "max-height:60vh" }, text);
+    const ok = await dialog({ title: "Лог ответа" + (r.runs.length ? " " + r.runs.join(", ") : ""), body: h("div", {}, h("p", { class: "status-note" }, "Файл: " + r.file), pre), ok: "Скопировать", cancel: "Закрыть" });
+    if (ok) { navigator.clipboard.writeText(text); toast("Скопировано. Пришли это мне."); }
+  }
+
   const engineLabel = (e) => !e ? "?" : e.label + (e.provider === "hermes" || e.provider === "claude-code" ? "" : e.free ? " · бесплатно" : ` · $${e.price_in}/$${e.price_out}`);
 
   // ------------------------------------------------------------ вход
@@ -355,6 +394,8 @@
     const toBottom = (force) => { if (force || stickBottom) scroller.scrollTop = scroller.scrollHeight; };
 
     const drawAll = () => {
+      const lastM = chat.messages[chat.messages.length - 1];
+      if (chat.run && lastM && lastM.role === "assistant" && lastM.status === "streaming" && !lastM.runInfo) lastM.runInfo = infoFromBeat(chat.run);
       list.replaceChildren(...chat.messages.map((m, i) => msgView(m, i === chat.messages.length - 1)));
       if (!chat.messages.length) list.append(h("div", { class: "status-note", style: "text-align:center" }, "Напиши первое сообщение"));
     };
@@ -392,12 +433,14 @@
       const el = h("div", { class: "msg assistant", "data-id": m.id },
         h("div", { class: "who-line" }, h("img", { class: "dot", src: "/static/icon.svg", alt: "" }), (ag ? ag.title : m.agent_id), h("span", { class: "status-note" }, en ? "· " + en.label : "")),
         toolsView(m.tools, m.id),
+        m.status === "streaming" && m.runInfo ? runStatusEl(m.runInfo) : null,
         body,
         m.status === "stopped" ? h("div", { class: "status-note" }, "Ответ остановлен") : null,
         m.status !== "streaming" ? h("div", { class: "msg-actions" },
           h("button", { onclick: () => { navigator.clipboard.writeText(m.content); toast("Скопировано"); } }, "Копировать"),
           isLast && m.engine_id === "brief" ? h("button", { onclick: () => runBrief() }, "Собрать сводку заново")
-            : isLast ? h("button", { onclick: () => sendMsg("", [], [], true) }, "Ответить заново") : null) : null);
+            : isLast ? h("button", { onclick: () => sendMsg("", [], [], true) }, "Ответить заново") : null,
+          S.me.role === "admin" && m.engine_id !== "brief" && !String(m.id).startsWith("live") ? h("button", { title: "Что делал этот ответ по шагам", onclick: () => showMsgLog(m.id) }, "Лог") : null) : null);
       return el;
     }
 
@@ -405,7 +448,8 @@
       if (running) return;
       if (!retry) chat.messages.push({ id: "tmp" + Date.now(), role: "user", content: text, attachments: atts.map((a) => ({ id: a.id, name: a.name, is_image: a.is_image })) });
       else if (chat.messages.length && chat.messages[chat.messages.length - 1].role === "assistant") chat.messages.pop();
-      const live = { id: "live", role: "assistant", content: "", tools: [], status: "streaming", agent_id: chat.agent_id, engine_id: chat.engine_id };
+      const live = { id: "live", role: "assistant", content: "", tools: [], status: "streaming", agent_id: chat.agent_id, engine_id: chat.engine_id,
+        runInfo: { t0: Date.now(), step: "отправляю запрос", stepT0: Date.now(), lastAt: Date.now() } };
       chat.messages.push(live);
       setRunning(true); drawAll(); toBottom(true);
       let liveEl = list.lastChild;
@@ -425,8 +469,12 @@
             const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
             if (!line.trim()) continue;
             const ev = JSON.parse(line);
-            if (ev.type === "delta") live.content += ev.text;
-            else if (ev.type === "tool") live.tools.push(ev);
+            const ri = live.runInfo;
+            if (ev.type === "heartbeat") { infoFromBeat(ev, ri); continue; } // строку статуса обновит таймер, перерисовка не нужна
+            ri.lastAt = Date.now();
+            if (ev.type === "start") ri.runId = ev.run_id;
+            else if (ev.type === "delta") { live.content += ev.text; if (ri.step !== "пишет ответ") { ri.step = "пишет ответ"; ri.stepT0 = Date.now(); } }
+            else if (ev.type === "tool") { live.tools.push(ev); if (!["completed", "done"].includes(ev.detail)) { ri.step = ev.name; ri.stepT0 = Date.now(); } }
             else if (ev.type === "error") live.error = ev.message;
             else if (ev.type === "end") live.status = ev.status;
             schedule();
@@ -876,7 +924,7 @@
   // ------------------------------------------------------------ админка
   async function viewAdmin(tab) {
     S.current = null;
-    const tabs = [["tree", "Схема"], ["agents", "Агенты"], ["skills", "Навыки"], ["models", "Модели"], ["status", "Состояние"], ["users", "Пользователи"]];
+    const tabs = [["tree", "Схема"], ["agents", "Агенты"], ["skills", "Навыки"], ["models", "Модели"], ["status", "Состояние"], ["logs", "Логи"], ["users", "Пользователи"]];
     const content = h("div", {}, h("div", { class: "status-note" }, "Загружаю…"));
     const main = h("main", { class: "main" }, topbar("Админка"), h("div", { class: "scroll" }, h("div", { class: "wrap page", style: "max-width:1000px" },
       h("h2", {}, "Агенты и админка"),
@@ -886,7 +934,7 @@
     shell(main, "admin");
     try {
       await reloadBootstrap();
-      const fn = { tree: adminTree, agents: adminAgents, skills: adminSkills, models: adminModels, status: adminStatus, users: adminUsers }[tab] || adminTree;
+      const fn = { tree: adminTree, agents: adminAgents, skills: adminSkills, models: adminModels, status: adminStatus, logs: adminLogs, users: adminUsers }[tab] || adminTree;
       content.replaceChildren(await fn());
     } catch (e) { content.replaceChildren(h("div", { class: "notice bad" }, e.message)); }
   }
@@ -984,6 +1032,36 @@
         h("button", { class: "btn", onclick: async () => { try { const r = await api("/api/admin/rebuild", { method: "POST" }); log.textContent = r.log; toast("Реестр пересобран"); } catch (e) { log.textContent = e.message; } } }, "Пересобрать реестр"),
         h("button", { class: "btn", disabled: !s.skills_sync_dir, title: s.skills_sync_dir || "Впиши HERMES_SKILLS_DIR в .env", onclick: async () => { try { const r = await api("/api/admin/sync-skills", { method: "POST" }); toast(`Скопировано навыков: ${r.copied} → ${r.to}`, 5000); } catch (e) { toast(e.message, 5000); } } }, "Отправить навыки в Hermes")),
       s.hermes.capabilities ? h("details", { style: "margin-top:14px" }, h("summary", {}, "Что умеет API Hermes"), h("pre", { class: "log" }, JSON.stringify(s.hermes.capabilities, null, 2))) : null);
+  }
+
+  async function adminLogs() {
+    const pre = h("pre", { class: "log", style: "max-height:62vh" }, "Загружаю…");
+    const info = h("div", { class: "status-note" });
+    const active = h("div", { class: "list", style: "margin-bottom:10px" });
+    const mode = h("select", {}, h("option", { value: "" }, "Последние 400 строк"), h("option", { value: "warn" }, "Только проблемы (тишина, ошибки)"));
+    const runIn = h("input", { placeholder: "номер ответа, например r3f9a2c", style: "max-width:240px" });
+    let text = "";
+    async function load() {
+      try {
+        const r = await api("/api/admin/logs?lines=400&level=" + mode.value + "&run=" + encodeURIComponent(runIn.value.trim()));
+        text = r.text || "Пока пусто. Журнал пишется с этой версии: отправь сообщение и загляни сюда снова.";
+        pre.textContent = text; pre.scrollTop = pre.scrollHeight;
+        info.textContent = "Файл журнала: " + r.file;
+        active.replaceChildren(...(r.active || []).map((a) => h("div", { class: "list-row" },
+          h("div", { class: "grow" }, h("b", {}, "Сейчас работает ответ " + a.run_id), h("div", { class: "sub" }, `идёт ${fmtClock(a.elapsed)} · шаг: ${a.step} (${fmtClock(a.step_elapsed)}) · без новостей ${fmtClock(a.idle)}`)),
+          h("button", { class: "btn small", onclick: () => { runIn.value = a.run_id; load(); } }, "Показать"))));
+      } catch (e) { pre.textContent = e.message; }
+    }
+    load();
+    return h("div", {},
+      h("p", { class: "lead" }, "Здесь видно, что делал каждый ответ: движок, модель, каждый шаг со временем, тишина без новостей и ошибки. Если ответ завис, нажми «Скопировать» (или «Лог» под ответом) и пришли мне. Ключи и пароли в журнал не попадают."),
+      active,
+      h("div", { class: "btn-row", style: "flex-wrap:wrap;margin-bottom:8px" }, mode, runIn,
+        h("button", { class: "btn", onclick: load }, "Обновить"),
+        h("button", { class: "btn", onclick: () => { navigator.clipboard.writeText(text); toast("Скопировано"); } }, "Скопировать"),
+        h("a", { class: "btn", href: "/api/admin/logs/download", download: "" }, "Скачать файл"),
+        h("button", { class: "btn", onclick: async () => { try { const r = await api("/api/admin/logs/open", { method: "POST" }); toast("Открыл папку " + r.dir, 4000); } catch (e) { toast(e.message, 6000); } } }, "Открыть папку")),
+      pre, info);
   }
 
   async function adminUsers() {

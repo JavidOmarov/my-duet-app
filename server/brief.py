@@ -652,11 +652,18 @@ async def run(force: bool = False) -> dict:
         if not force and (_kv("done") or {}).get("day") == day:
             return {"ok": True, "skipped": True}
         STATE.update(running=True, started=time.time(), error="", step="начинаю")
+        from . import runlog
+        t0 = time.time()
+        runlog.info(f"[brief] сводка: начинаю (force={force})")
         try:
             last = _kv("last_mail_ts")
             since = max(float(last or 0), time.time() - 3 * 86400) if last else time.time() - 86400
             d = await collect(since)
+            runlog.info(f"[brief] данные собраны за {time.time() - t0:.1f}s: " + ", ".join(
+                f"{k}={'ok' if d[k].get('ok') else ('ошибка: ' + str(d[k].get('error', ''))[:120] if d[k].get('configured') else 'не настроено')}"
+                for k in ("mail", "calendar", "meta")))
             text, meta, write_err = await write(d, user)
+            runlog.info(f"[brief] текст написан за {time.time() - t0:.1f}s" + (f"; модель не смогла: {write_err[:200]}" if write_err else ""))
             text = text + "\n\n" + _sources_line(d)
             chat = brief_chat(user, day)
             now = db.now()
@@ -679,9 +686,11 @@ async def run(force: bool = False) -> dict:
                 _kv_set("last_mail_ts", time.time())
             _kv_set("done", {"day": day, "chat_id": cid, "at": time.time(), "seen": False, "write_error": write_err})
             _kv_set("sources", _source_report(d))
+            runlog.info(f"[brief] готово за {time.time() - t0:.1f}s")
             return {"ok": True, "chat_id": cid, "write_error": write_err}
         except Exception as exc:
             STATE["error"] = str(exc)[:300]
+            runlog.error(f"[brief] сбой за {time.time() - t0:.1f}s: {type(exc).__name__}: {exc}", exc=True)
             return {"ok": False, "error": STATE["error"]}
         finally:
             STATE.update(running=False, step="")
@@ -738,7 +747,8 @@ async def scheduler() -> None:
             if ENABLED and dt.datetime.now().hour >= AFTER_HOUR and (_kv("done") or {}).get("day") != today():
                 await run()
         except Exception:
-            pass
+            from . import runlog
+            runlog.error("[brief] сбой планировщика", exc=True)
         await asyncio.sleep(300)
 
 

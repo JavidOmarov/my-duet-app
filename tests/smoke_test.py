@@ -54,7 +54,9 @@ env = dict(os.environ, DATA_DIR=str(TMP / "data"), MYDUET_DIR=str(TMP / "my-duet
            # Утренняя сводка: календарь и реклама — поддельные, почта не подключена.
            BRIEF_AFTER_HOUR="0", BRIEF_NAME="", GMAIL_ADDRESS="", GMAIL_APP_PASSWORD="",
            GOOGLE_CALENDAR_ICS=f"http://127.0.0.1:{MOCK_PORT}/cal.ics", META_ACCESS_TOKEN="meta-test",
-           META_API_BASE=f"http://127.0.0.1:{MOCK_PORT}/graph", META_AD_ACCOUNT_IDS="")
+           META_API_BASE=f"http://127.0.0.1:{MOCK_PORT}/graph", META_AD_ACCOUNT_IDS="",
+           # Журнал: во временную папку, «ещё работаю» каждые полсекунды, тишина — после 1.5 секунды.
+           LOG_DIR=str(TMP / "logs"), HEARTBEAT_SEC="0.5", STALL_WARN_SEC="1.5")
 (TMP / "my-duet" / "memory").mkdir(parents=True, exist_ok=True)
 (TMP / "my-duet" / "memory" / "tasks.md").write_text(
     "# Задачи\n\n## T-001 Упаковать профиль\n- статус: в работе\n- чья: моя\n- следующий шаг: сделать обложку\n- срок: 2026-12-20\n\n"
@@ -258,6 +260,44 @@ try:
     check("гость видит только свой расход и не видит лимит подписки", gu["models"] == [] and gu["claude_limits"] == [] and not gu["everyone"], gu)
     go = g.get("/api/usage/openrouter").json()
     check("гость видит остаток бесплатных, но не деньги аккаунта", go.get("free_daily") and "usage" not in go and "credits" not in go, go)
+
+    # --- журнал (логи)
+    lg = c.get("/api/admin/logs", params={"msg": full["messages"][1]["id"], "lines": 2000}).json()
+    t = lg["text"]
+    check("журнал: ответ Hermes по шагам (старт, HTTP 200, инструмент, первые слова, конец)",
+          lg["runs"] and "СТАРТ ответа" in t and "Hermes ответил HTTP 200" in t and "web_search" in t and "первые слова" in t and "КОНЕЦ: статус=done" in t, t[-800:])
+    check("журнал: файл во временной папке, в папке приложения ничего", (TMP / "logs" / "my-duet.log").exists() and not (APP / "logs").exists())
+    ev = send(chat2["id"], "зависни на сложной задаче")
+    beats = [e for e in ev if e["type"] == "heartbeat"]
+    check("окно получает «ещё работаю»: шаг и секунды", beats and any(b["step"] == "terminal" and b["step_elapsed"] >= 0.4 for b in beats) and beats[0]["run_id"].startswith("r"), beats[:2])
+    check("ответ после долгой работы дошёл", ev[-1]["status"] == "done" and "Готово после долгой работы" in "".join(e.get("text", "") for e in ev))
+    rid = beats[0]["run_id"]
+    rt = c.get("/api/admin/logs", params={"run": rid}).json()["text"]
+    check("журнал: keepalive не считается тишиной, рассуждение модели видно", "ТИШИНА" not in rt and "думает" in rt and "рассуждений=" in rt, rt[-600:])
+    ev = send(chat2["id"], "оборви ответ")
+    rt = c.get("/api/admin/logs", params={"run": [e for e in ev if e["type"] == "start"][0]["run_id"]}).json()["text"]
+    check("журнал: оборванный поток без [DONE] записан", "без [DONE]" in rt, rt[-400:])
+    ev = send(chat3["id"], "много stderr перед ответом")
+    check("Claude Code с большим stderr не зависает", ev[-1]["status"] == "done", ev[-2:])
+    rid = [e for e in ev if e["type"] == "start"][0]["run_id"]
+    rt = c.get("/api/admin/logs", params={"run": rid, "lines": 5000}).json()["text"]
+    check("журнал Claude Code: запуск, pid, stderr, результат инструмента, код выхода",
+          "pid=" in rt and "stderr: debug line" in rt and "вернул результат" in rt and "завершился, код 0" in rt and "КОНЕЦ: статус=done" in rt, rt[-600:])
+    # настоящая тишина: ни байта дольше STALL_WARN_SEC
+    ev = send(chat2["id"], "молчи долго")
+    rid = [e for e in ev if e["type"] == "start"][0]["run_id"]
+    rt = c.get("/api/admin/logs", params={"run": rid}).json()["text"]
+    beats = [e for e in ev if e["type"] == "heartbeat"]
+    check("журнал: тишина записана с шагом, на котором висит", "ТИШИНА" in rt and "«browser_navigate»" in rt, rt[-600:])
+    check("окно видит, сколько секунд нет новостей", any(b["idle"] >= 1.5 and b["step"] == "browser_navigate" for b in beats), beats[-2:])
+    warn = c.get("/api/admin/logs", params={"level": "warn", "lines": 5000}).json()["text"]
+    check("фильтр «только проблемы» отдаёт предупреждения и ошибки", all((" WARNING " in ln or " ERROR " in ln or "Traceback" in ln) for ln in warn.splitlines() if ln.strip()))
+    whole = (TMP / "logs" / "my-duet.log").read_text(encoding="utf-8")
+    check("журнал: ключи и пароли не попали в файл", all(x not in whole for x in ("testkey", "testpass123", "or-test-key", "or-mgmt-key", "must-not-leak", "meta-test")))
+    check("журнал: текст переписки не пишется", "Сколько бюджет" not in whole and "заметка 42" not in whole)
+    dl = c.get("/api/admin/logs/download")
+    check("журнал: скачивание файлом", dl.status_code == 200 and "attachment" in dl.headers.get("content-disposition", "") and "СТАРТ ответа" in dl.text)
+    check("гостю журнал закрыт", g.get("/api/admin/logs").status_code == 403 and g.get("/api/admin/logs/download").status_code == 403)
 
     # --- админка
     st = c.get("/api/admin/status").json()

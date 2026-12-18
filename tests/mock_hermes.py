@@ -54,6 +54,32 @@ async def chat(req: Request):
     if isinstance(last, list):
         last = " ".join(p.get("text", "") for p in last if p.get("type") == "text")
     slow = "медленно" in last
+    if "зависни" in last:
+        # Сложная задача: инструмент, потом долго только keepalive и рассуждения, потом ответ.
+        async def hang():
+            import asyncio
+            yield "event: hermes.tool.progress\n" + "data: " + json.dumps({"tool": "terminal", "preview": "python big_job.py"}) + "\n\n"
+            for _ in range(8):
+                await asyncio.sleep(0.5)
+                yield ": keepalive\n\n"
+            for _ in range(3):
+                yield "data: " + json.dumps({"choices": [{"index": 0, "delta": {"reasoning": "думаю..."}}]}) + "\n\n"
+            yield "data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": "Готово после долгой работы."}}]}, ensure_ascii=False) + "\n\n"
+            yield "data: " + json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}) + "\n\n"
+            yield "data: [DONE]\n\n"
+        return StreamingResponse(hang(), media_type="text/event-stream")
+    if "молчи" in last:
+        async def silent():
+            import asyncio
+            yield "event: hermes.tool.progress\n" + "data: " + json.dumps({"tool": "browser_navigate", "preview": "example.com"}) + "\n\n"
+            await asyncio.sleep(3.2)  # ни байта: так выглядит настоящее зависание
+            yield "data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": "Проснулся."}}]}, ensure_ascii=False) + "\n\n"
+            yield "data: [DONE]\n\n"
+        return StreamingResponse(silent(), media_type="text/event-stream")
+    if "оборви" in last:
+        async def cut():
+            yield "data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": "Начал и "}}]}, ensure_ascii=False) + "\n\n"
+        return StreamingResponse(cut(), media_type="text/event-stream")
     words = ["Привет", "! ", "Ты ", "написал: ", last[:40], ". ", "Модель: ", str(body.get("model")), "."]
 
     async def gen():
