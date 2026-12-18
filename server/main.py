@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import auth, brief, config, db, engines, files, registry, runlog, usage
+from . import auth, brief, config, db, engines, files, registry, runlog, usage, vision
 
 runlog.setup()
 
@@ -28,6 +28,10 @@ async def _start_brief():
                 f"Hermes {config.HERMES_URL}, Claude Code {'включён' if config.CLAUDE_CODE_ENABLED else 'выключен'}")
     t = asyncio.create_task(brief.scheduler())
     BG.add(t)
+    # Запасные модели для картинок в config.yaml Hermes (если NVIDIA отвечает 503, Hermes перейдёт на следующую).
+    t2 = asyncio.create_task(vision.ensure_fallback())
+    BG.add(t2)
+    t2.add_done_callback(BG.discard)
 
 
 @app.middleware("http")
@@ -617,11 +621,21 @@ async def _run_chat(chat: dict, user: dict, msg_id: str, run: dict) -> None:
                     break
         else:
             msgs = _openai_messages(chat, user, history)
-            async for ev in engines.hermes_stream(msgs, engine, chat["id"], user, trace=trace):
-                text, tools, status, error = await _handle(ev, run, chat, text, tools, status, error)
-                if time.time() - last_save > 1.5:
-                    _save_msg(msg_id, text, tools, "streaming")
-                    last_save = time.time()
+            n_img = vision.has_images(msgs)
+            img_since = time.time()
+            if n_img:
+                vs = vision.status()
+                trace.line(f"картинок в сообщении: {n_img}; Hermes читает их моделью «{vs.get('primary') or 'по умолчанию'}», "
+                           f"запасные: {', '.join(vs.get('chain') or []) or 'нет'}")
+            try:
+                async for ev in engines.hermes_stream(msgs, engine, chat["id"], user, trace=trace):
+                    text, tools, status, error = await _handle(ev, run, chat, text, tools, status, error)
+                    if time.time() - last_save > 1.5:
+                        _save_msg(msg_id, text, tools, "streaming")
+                        last_save = time.time()
+            finally:
+                if n_img:
+                    _log_vision(trace, img_since)
     except asyncio.CancelledError:
         status = "stopped"
         trace.line(f"остановлено на шаге «{trace.step_name}»", 30)
@@ -643,6 +657,23 @@ async def _run_chat(chat: dict, user: dict, msg_id: str, run: dict) -> None:
         db.ex("UPDATE chats SET updated_at = ? WHERE id = ?", (db.now(), chat["id"]))
         await _publish(run, {"type": "end", "status": status, "message_id": msg_id})
         RUNS.pop(chat["id"], None)
+
+
+def _log_vision(trace, since: float) -> None:
+    """Что Hermes делал с картинкой: ошибка основной модели, переход на запасную. Берём из его журнала."""
+    try:
+        got = vision.vision_log_lines(since)
+    except Exception as exc:
+        trace.line(f"журнал Hermes про картинки не прочитал: {type(exc).__name__}", 30)
+        return
+    if not got:
+        trace.line("журнал Hermes: про картинки ошибок и переходов нет" if vision.hermes_log_path()
+                   else "журнал Hermes (logs/agent.log) не нашёл, переходы на запасные модели не видны")
+        return
+    for ln in got:
+        low = ln.lower()
+        bad = any(w in low for w in ("exhausted", "failed", "error", " 503", " 429", "warning"))
+        trace.line("Hermes (картинки): " + ln, 30 if bad else 20)
 
 
 async def _handle(ev, run, chat, text, tools, status, error):
@@ -966,7 +997,15 @@ async def admin_status(user=Depends(auth.admin_user)):
         "claude_code": claude,
         "registry": reg,
         "skills_sync_dir": config.HERMES_SKILLS_DIR,
+        "vision": await _safe(asyncio.to_thread(vision.status), {"status": "не прочитал"}, "картинки"),
     }
+
+
+@app.post("/api/admin/vision-fallback")
+async def admin_vision_fallback(user=Depends(auth.admin_user)):
+    """Кнопка в «Состоянии»: заново подобрать запасные модели для картинок и записать их в config.yaml Hermes."""
+    res = await vision.ensure_fallback(force=True)
+    return dict(res, **{k: v for k, v in vision.status().items() if k in ("chain", "primary", "provider")})
 
 
 @app.post("/api/admin/rebuild")

@@ -43,7 +43,10 @@ def wait(url):
 # Настройки «Hermes» для вкладки «Расход»: основная модель бесплатная, ключ OpenRouter лежит в .env Hermes.
 HERMES_CFG = TMP / "hermes-home"
 HERMES_CFG.mkdir()
-(HERMES_CFG / "config.yaml").write_text("model:\n  default: test/free-model:free\n  provider: openrouter\n", encoding="utf-8")
+HERMES_YAML = ("# мой конфиг Hermes\nmodel:\n  default: test/free-model:free\n  provider: openrouter\n\n"
+               "auxiliary:\n  vision:\n    provider: openrouter   # картинки\n    model: nvidia/nemotron-3.5-super-vl:free\n"
+               "  compression:\n    provider: auto\n\ndisplay:\n  skin: default\n")
+(HERMES_CFG / "config.yaml").write_text(HERMES_YAML, encoding="utf-8")
 (HERMES_CFG / ".env").write_text("OPENROUTER_API_KEY=or-test-key\n", encoding="utf-8")
 env = dict(os.environ, DATA_DIR=str(TMP / "data"), MYDUET_DIR=str(TMP / "my-duet"), ADMIN_USER="admin",
            ADMIN_PASSWORD="testpass123", HERMES_URL=f"http://127.0.0.1:{MOCK_PORT}", HERMES_API_KEY="testkey",
@@ -61,7 +64,7 @@ env = dict(os.environ, DATA_DIR=str(TMP / "data"), MYDUET_DIR=str(TMP / "my-duet
 (TMP / "my-duet" / "memory" / "tasks.md").write_text(
     "# Задачи\n\n## T-001 Упаковать профиль\n- статус: в работе\n- чья: моя\n- следующий шаг: сделать обложку\n- срок: 2026-12-20\n\n"
     "## T-002 Старая задача\n- статус: готово\n", encoding="utf-8")
-mock = subprocess.Popen([PY, str(APP / "tests" / "mock_hermes.py"), str(MOCK_PORT)])
+mock = subprocess.Popen([PY, str(APP / "tests" / "mock_hermes.py"), str(MOCK_PORT)], env=dict(os.environ, MOCK_HERMES_HOME=str(HERMES_CFG)))
 app = subprocess.Popen([PY, "-m", "server"], cwd=APP, env=env)
 try:
     wait(f"http://127.0.0.1:{MOCK_PORT}/health")
@@ -161,6 +164,45 @@ try:
     check("переписка сохранена (2 сообщения, инструмент записан)", len(full["messages"]) == 2 and full["messages"][1]["tools"], len(full["messages"]))
     check("название чата из первого сообщения", full["title"].startswith("Сколько бюджет"))
 
+    # --- картинки: запасные бесплатные модели в config.yaml Hermes и журнал перехода
+    import yaml
+    for _ in range(50):
+        hc = yaml.safe_load((HERMES_CFG / "config.yaml").read_text(encoding="utf-8"))
+        if hc.get("auxiliary", {}).get("vision", {}).get("fallback_chain"):
+            break
+        time.sleep(0.1)
+    chain = [e["model"] for e in hc["auxiliary"]["vision"].get("fallback_chain") or []]
+    check("картинки: при запуске в config.yaml Hermes дописаны запасные модели", chain == ["google/gemma-4-31b-it:free", "acme/vision-lite:free"], chain)
+    check("картинки: только бесплатные, без платной и без основной", all(m.endswith(":free") for m in chain) and "openai/gpt-9-vision" not in chain
+          and "nvidia/nemotron-3.5-super-vl:free" not in chain, chain)
+    check("картинки: free_only включён, остальное в config.yaml не тронуто",
+          hc["auxiliary"].get("free_only") is True and hc["model"]["default"] == "test/free-model:free" and hc["display"]["skin"] == "default"
+          and hc["auxiliary"]["vision"]["model"] == "nvidia/nemotron-3.5-super-vl:free" and hc["auxiliary"]["compression"]["provider"] == "auto", hc)
+    txt = (HERMES_CFG / "config.yaml").read_text(encoding="utf-8")
+    check("картинки: комментарии сохранены, копия старого файла рядом", "# мой конфиг Hermes" in txt and "# картинки" in txt
+          and len(list(HERMES_CFG.glob("config.yaml.bak-myduet-*"))) == 1, txt)
+    st = c.get("/api/admin/status").json().get("vision") or {}
+    check("картинки: «Состояние» показывает основную и запасные", st.get("primary") == "nvidia/nemotron-3.5-super-vl:free" and st.get("chain") == chain, st)
+    r = c.post("/api/admin/vision-fallback").json()
+    check("картинки: кнопка «Обновить» второй раз ничего не меняет", r.get("ok") and not r.get("changed")
+          and len(list(HERMES_CFG.glob("config.yaml.bak-myduet-*"))) == 1, r)
+    png = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+                        "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082")
+    upi = c.post("/api/uploads", files={"upload": ("image.png", png, "image/png")}).json()
+    ev = []
+    with c.stream("POST", f"/api/chats/{chat['id']}/send", json={"content": "что это", "upload_ids": [upi["id"]]}) as s:
+        for line in s.iter_lines():
+            if line.strip():
+                ev.append(json.loads(line))
+    check("картинки: ответ с фото пришёл", ev[-1].get("status") == "done", ev[-1])
+    last_body = httpx.get(f"http://127.0.0.1:{MOCK_PORT}/_log").json()[-1]["body"]["messages"][-1]["content"]
+    check("картинки: фото ушло в Hermes как image_url", isinstance(last_body, list) and any(p.get("type") == "image_url" for p in last_body))
+    run_id = next(e["run_id"] for e in ev if e["type"] == "start")
+    lg = c.get(f"/api/admin/logs?lines=400&run={run_id}").json()
+    lt = json.dumps(lg, ensure_ascii=False)
+    check("картинки: в журнале ответа видна основная модель, ошибка 503 и переход на запасную",
+          "картинок в сообщении: 1" in lt and "content safety screening" in lt and "fallback_chain[0]" in lt and "gemma-4-31b-it:free" in lt, lt[-600:])
+
     # --- смена модели на платную из списка
     other = next(e for e in b["engines"] if e["provider"] == "openrouter")
     c.patch(f"/api/chats/{chat['id']}", json={"engine_id": other["id"]})
@@ -238,8 +280,8 @@ try:
     us = c.get("/api/usage", params={"period": "today"}).json()
     rows = {(m["engine_id"], m["model"]): m for m in us["models"]}
     hd = rows.get(("", "test/free-model:free"))
-    check("расход: Hermes по умолчанию — модель из config.yaml Hermes, бесплатная; у остановленного ответа токенов нет",
-          hd and hd["kind"] == "free" and hd["or_free"] and hd["requests"] == 2 and hd["input_tokens"] == 1200 and hd["tokens_unknown"] == 1, us["models"])
+    check("расход: Hermes по умолчанию — модель из config.yaml Hermes, бесплатная (3 ответа, один с фото); у остановленного ответа токенов нет",
+          hd and hd["kind"] == "free" and hd["or_free"] and hd["requests"] == 3 and hd["input_tokens"] == 2400 and hd["tokens_unknown"] == 1, us["models"])
     fr = rows.get((other["id"], other["model"]))
     check("расход: бесплатная модель OpenRouter посчитана, $0", fr and fr["kind"] == "free" and fr["requests"] == 1 and fr["or_free"] and fr["cost_usd"] == 0, fr)
     pr = rows.get((paid["id"], paid["model"]))

@@ -1091,11 +1091,35 @@
         row("Hermes", s.hermes.ok, `${s.hermes.url} · режим ${s.hermes.mode}` + (s.hermes.error ? " · " + s.hermes.error : "") + (s.hermes.key_problem ? " · ключ не подходит" : "")),
         row("Claude Code (подписка)", cc.enabled && cc.found, !cc.enabled ? "Выключен (CLAUDE_CODE_ENABLED=false)" : cc.found ? `${cc.path} · ${cc.version || ""}` + (cc.error ? " · " + cc.error : "") : "Программа claude не найдена" + (cc.error ? " · " + cc.error : "")),
         row("Набор агентов", s.registry.ok, (s.registry.dir || "") + (s.registry.ok ? "" : " · проверка нашла проблему, смотри ниже"))),
+      visionBlock(s.vision || {}),
       h("h3", { style: "margin:18px 0 6px" }, "Проверка набора"), log,
       h("div", { class: "btn-row" },
         h("button", { class: "btn", onclick: async () => { try { const r = await api("/api/admin/rebuild", { method: "POST" }); log.textContent = r.log; toast("Реестр пересобран"); } catch (e) { log.textContent = e.message; } } }, "Пересобрать реестр"),
         h("button", { class: "btn", disabled: !s.skills_sync_dir, title: s.skills_sync_dir || "Впиши HERMES_SKILLS_DIR в .env", onclick: async () => { try { const r = await api("/api/admin/sync-skills", { method: "POST" }); toast(`Скопировано навыков: ${r.copied} → ${r.to}`, 5000); } catch (e) { toast(e.message, 5000); } } }, "Отправить навыки в Hermes")),
       s.hermes.capabilities ? h("details", { style: "margin-top:14px" }, h("summary", {}, "Что умеет API Hermes"), h("pre", { class: "log" }, JSON.stringify(s.hermes.capabilities, null, 2))) : null);
+  }
+
+  function visionBlock(v) {
+    const sub = h("div", { class: "sub" });
+    const badge = h("span", { class: "badge" });
+    const fill = (x) => {
+      const chain = (x.chain || []).join(", ") || "нет";
+      sub.textContent = `Основная: ${x.primary || "по умолчанию"} · запасные (только бесплатные): ${chain}` +
+        (x.status ? ` · ${x.status}` : "") + (x.backup ? ` · копия старого файла: ${x.backup}` : "") +
+        (x.read_error ? ` · ${x.read_error}` : "") + (x.auto === false ? " · автонастройка выключена (VISION_FALLBACK_AUTO=false)" : "");
+      const ok = (x.chain || []).length > 0;
+      badge.className = "badge " + (ok ? "ok" : "bad");
+      badge.textContent = ok ? "есть запасные" : "нет запасных";
+    };
+    fill(v);
+    const btn = h("button", { class: "btn", onclick: async () => {
+      btn.disabled = true;
+      try { const r = await api("/api/admin/vision-fallback", { method: "POST" }); fill(r); toast(r.status || "Готово", 5000); }
+      catch (e) { toast(e.message, 6000); }
+      finally { btn.disabled = false; }
+    } }, "Обновить запасные модели");
+    return h("div", { class: "list", style: "margin-top:10px" },
+      h("div", { class: "list-row" }, h("div", { class: "grow" }, h("b", {}, "Картинки (модель Hermes для фото)"), sub), badge, btn));
   }
 
   async function adminLogs() {

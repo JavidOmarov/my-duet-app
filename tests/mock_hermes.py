@@ -5,6 +5,7 @@
 Запуск: python tests/mock_hermes.py 18642
 """
 import json
+import os
 import sys
 import time
 
@@ -51,6 +52,17 @@ async def chat(req: Request):
     LOG.append({"body": body, "session_id": req.headers.get("x-hermes-session-id"),
                 "session_key": req.headers.get("x-hermes-session-key")})
     last = body["messages"][-1]["content"]
+    if isinstance(last, list) and any(p.get("type") == "image_url" for p in last) and os.environ.get("MOCK_HERMES_HOME"):
+        # Как настоящий Hermes: модель для картинок ответила 503, он перешёл на запасную и записал это в logs/agent.log.
+        logs = os.path.join(os.environ["MOCK_HERMES_HOME"], "logs")
+        os.makedirs(logs, exist_ok=True)
+        ts = time.strftime("%Y-%m-%d %H:%M:%S") + ",123"
+        with open(os.path.join(logs, "agent.log"), "a", encoding="utf-8") as f:
+            f.write(f"{ts} INFO run_agent: Turn started\n")
+            f.write(f"{ts} INFO agent.auxiliary_client: Auxiliary vision: provider overloaded on openrouter "
+                    "(Error code: 503 - content safety screening is temporarily unavailable), trying fallback\n")
+            f.write(f"{ts} INFO agent.auxiliary_client: Auxiliary vision: provider overloaded on openrouter "
+                    "— configured fallback to fallback_chain[0](openrouter) (google/gemma-4-31b-it:free)\n")
     if isinstance(last, list):
         last = " ".join(p.get("text", "") for p in last if p.get("type") == "text")
     slow = "медленно" in last
@@ -115,6 +127,18 @@ async def or_key(req: Request):
     return {"data": {"label": "test", "usage": 12.5, "usage_daily": 0.5, "usage_weekly": 3.25, "usage_monthly": 9.0,
                      "limit": None, "limit_remaining": None, "is_free_tier": False,
                      "free_model_daily_requests": {"limit": 1000, "remaining": 958, "used": 42}}}
+
+
+@app.get("/or/models")
+async def or_models():
+    # Список моделей OpenRouter: две бесплатные с картинками, одна платная с картинками, одна бесплатная без картинок.
+    def m(mid, ins):
+        return {"id": mid, "architecture": {"input_modalities": ins, "output_modalities": ["text"]}}
+    return {"data": [m("nvidia/nemotron-3.5-super-vl:free", ["text", "image"]),
+                     m("google/gemma-4-31b-it:free", ["text", "image"]),
+                     m("openai/gpt-9-vision", ["text", "image"]),
+                     m("acme/vision-lite:free", ["image", "text"]),
+                     m("nvidia/nemotron-3-ultra:free", ["text"])]}
 
 
 @app.get("/or/credits")
