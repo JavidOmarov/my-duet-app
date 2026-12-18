@@ -48,6 +48,14 @@ async def registry_error(_, exc: registry.RegistryError):
     return JSONResponse({"detail": str(exc)}, status_code=400)
 
 
+@app.exception_handler(Exception)
+async def unexpected_error(request: Request, exc: Exception):
+    """Вместо голой «Ошибка 500» — короткая причина на экране и полный след в журнале (вкладка «Логи»)."""
+    runlog.error(f"Ошибка 500 на {request.method} {request.url.path}: {type(exc).__name__}: {exc}", exc=True)
+    return JSONResponse({"detail": f"Внутренняя ошибка: {type(exc).__name__}: {str(exc)[:300]}. Подробности во вкладке «Логи»."},
+                        status_code=500)
+
+
 # ------------------------------------------------------------------ вход
 
 class LoginIn(BaseModel):
@@ -360,6 +368,10 @@ def _msg_out(m: dict) -> dict:
     m = dict(m)
     m["tools"] = json.loads(m.get("tools") or "[]")
     m["attachments"] = json.loads(m.get("attachments") or "[]")
+    try:
+        m["reply_to"] = json.loads(m.get("reply_to") or "null")
+    except ValueError:
+        m["reply_to"] = None
     return m
 
 
@@ -488,6 +500,23 @@ def _attachment_block(att: list[dict], include_images: bool) -> tuple[str, list[
     return "\n\n".join(text_parts), images
 
 
+QUOTE_MAX = 4000
+
+
+def _with_quote(m: dict) -> str:
+    """Если пользователь ответил на конкретное сообщение — цитата идёт модели перед его текстом."""
+    content = m.get("content") or ""
+    try:
+        rt = json.loads(m.get("reply_to") or "null")
+    except ValueError:
+        rt = None
+    if m.get("role") != "user" or not isinstance(rt, dict) or not (rt.get("text") or "").strip():
+        return content
+    whose = "твоё сообщение (ассистента)" if rt.get("role") == "assistant" else "своё же сообщение"
+    quoted = "\n".join("> " + line for line in rt["text"].strip().splitlines())
+    return f"[Пользователь отвечает на {whose}, цитата:]\n{quoted}\n\n{content}".strip()
+
+
 def _openai_messages(chat: dict, user: dict, history: list[dict]) -> list[dict]:
     msgs = [{"role": "system", "content": _system_prompt(chat, user)}]
     last_user = max((i for i, m in enumerate(history) if m["role"] == "user"), default=-1)
@@ -495,7 +524,7 @@ def _openai_messages(chat: dict, user: dict, history: list[dict]) -> list[dict]:
         if m["role"] not in ("user", "assistant") or (m["role"] == "assistant" and not m["content"].strip()):
             continue
         att = json.loads(m.get("attachments") or "[]")
-        content = m["content"]
+        content = _with_quote(m)
         if att and m["role"] == "user":
             block, images = _attachment_block(att, include_images=(i == last_user))
             content = (content + "\n\n" + block).strip()
@@ -511,24 +540,31 @@ def _cc_prompt(chat: dict, history: list[dict], resume: bool) -> str:
     last = history[-1]
     att = json.loads(last.get("attachments") or "[]")
     block, _ = _attachment_block(att, include_images=False)
-    new_text = (last["content"] + ("\n\n" + block if block else "")).strip()
+    new_text = (_with_quote(last) + ("\n\n" + block if block else "")).strip()
     earlier = [m for m in history[:-1] if m["role"] in ("user", "assistant") and m["content"].strip()]
     if resume or not earlier:
         return new_text
     lines = ["Это продолжение разговора из приложения. Предыдущая переписка:"]
     for m in earlier[-40:]:
         who = "Пользователь" if m["role"] == "user" else "Ассистент"
-        lines.append(f"### {who}\n{m['content']}")
+        lines.append(f"### {who}\n{_with_quote(m)}")
     lines.append("### Новое сообщение пользователя\n" + new_text)
     return "\n\n".join(lines)
 
 
 # ------------------------------------------------------------------ отправка и поток ответа
 
+class ReplyIn(BaseModel):
+    id: str = ""
+    role: str = ""
+    text: str = ""
+
+
 class SendIn(BaseModel):
     content: str = ""
     upload_ids: list[str] = []
     retry: bool = False
+    reply_to: ReplyIn | None = None
 
 
 async def _publish(run: dict, event: dict) -> None:
@@ -667,9 +703,16 @@ async def send(cid: str, body: SendIn, user=Depends(auth.current_user)):
                              "is_image": files.is_image(u["name"])})
         if not content and not atts:
             raise HTTPException(400, "Пустое сообщение")
+        reply = ""
+        if body.reply_to and body.reply_to.text.strip():
+            src = db.q1("SELECT id, role FROM messages WHERE id = ? AND chat_id = ?", (body.reply_to.id, cid)) if body.reply_to.id else None
+            q = body.reply_to.text.strip()
+            role = src["role"] if src else (body.reply_to.role if body.reply_to.role in ("user", "assistant") else "assistant")
+            reply = json.dumps({"id": src["id"] if src else "", "role": role,
+                                "text": q[:QUOTE_MAX] + ("…" if len(q) > QUOTE_MAX else "")}, ensure_ascii=False)
         db.ex(
-            "INSERT INTO messages(id, chat_id, role, content, attachments, engine_id, agent_id, status, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-            (db.new_id(), cid, "user", content, json.dumps(atts, ensure_ascii=False), chat["engine_id"], chat["agent_id"], "done", db.now()),
+            "INSERT INTO messages(id, chat_id, role, content, attachments, engine_id, agent_id, status, created_at, reply_to) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (db.new_id(), cid, "user", content, json.dumps(atts, ensure_ascii=False), chat["engine_id"], chat["agent_id"], "done", db.now(), reply),
         )
         if chat["title"] == "Новый чат":
             title = (content or atts[0]["name"]).replace("\n", " ")
@@ -893,14 +936,35 @@ async def admin_add_engine(body: EngineIn, user=Depends(auth.admin_user)):
     return {"log": registry.add_engine(body.model_dump())}
 
 
+async def _safe(coro, fallback: dict, what: str) -> dict:
+    """Одна часть «Состояния» не должна ронять всю вкладку: ошибка уходит в журнал и в ответ."""
+    try:
+        return await coro
+    except Exception as exc:
+        runlog.error(f"Состояние: {what} — {type(exc).__name__}: {exc}", exc=True)
+        return dict(fallback, error=f"{type(exc).__name__}: {exc}"[:300])
+
+
+async def _registry_check() -> dict:
+    d = config.MYDUET_DIR
+    if not d.is_dir():
+        return {"ok": False, "dir": str(d), "log": f"Папка набора агентов не найдена: {d}. Укажи верный путь в MYDUET_DIR в файле .env."}
+    ok, log = await asyncio.to_thread(registry.rebuild, True)
+    return {"ok": ok, "log": log, "dir": str(d)}
+
+
 @app.get("/api/admin/status")
 async def admin_status(user=Depends(auth.admin_user)):
-    hermes, claude = await asyncio.gather(engines.hermes_status(), engines.claude_status())
-    ok, log = await asyncio.to_thread(registry.rebuild, True)
+    hermes, claude, reg = await asyncio.gather(
+        _safe(engines.hermes_status(), {"ok": False, "url": config.HERMES_URL, "mode": config.ENGINE_MODE}, "Hermes"),
+        _safe(engines.claude_status(), {"enabled": config.CLAUDE_CODE_ENABLED, "found": False}, "Claude Code"),
+        _safe(_registry_check(), {"ok": False, "dir": str(config.MYDUET_DIR), "log": ""}, "проверка набора"))
+    if reg.get("error") and not reg.get("log"):
+        reg["log"] = "Проверка набора упала: " + reg["error"]
     return {
         "hermes": hermes,
         "claude_code": claude,
-        "registry": {"ok": ok, "log": log, "dir": str(config.MYDUET_DIR)},
+        "registry": reg,
         "skills_sync_dir": config.HERMES_SKILLS_DIR,
     }
 

@@ -42,6 +42,27 @@
     return data;
   }
 
+  // Копирование, которое работает и в браузере, и в окне программы (pywebview):
+  // 1) буфер браузера, 2) старый способ через скрытое поле, 3) буфер Windows через окно программы.
+  async function copyText(text, okMsg = "Скопировано") {
+    text = String(text ?? "");
+    let ok = false;
+    try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); ok = true; } } catch (e) { ok = false; }
+    if (!ok) {
+      const ta = document.createElement("textarea");
+      ta.value = text; ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;top:0;left:-9999px;opacity:0";
+      document.body.append(ta); ta.focus(); ta.select();
+      try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+      ta.remove();
+    }
+    if (!ok && window.pywebview && window.pywebview.api && window.pywebview.api.copy_text) {
+      try { ok = !!(await window.pywebview.api.copy_text(text)); } catch (e) { ok = false; }
+    }
+    toast(ok ? okMsg : "Не получилось скопировать. Выдели текст мышкой и нажми Ctrl+C.", ok ? 2600 : 5000);
+    return ok;
+  }
+
   function toast(text, ms = 2600) {
     const t = h("div", { class: "toast" }, text);
     document.body.append(t);
@@ -65,7 +86,7 @@
     const html = DOMPurify.sanitize(marked.parse(text || "", { gfm: true, breaks: true }), { ADD_ATTR: ["target"] });
     const div = h("div", { class: "md", html });
     div.querySelectorAll("pre").forEach((pre) => {
-      const b = h("button", { class: "copy-code", onclick: () => { navigator.clipboard.writeText(pre.innerText.replace(/Копировать$/, "")); b.textContent = "Скопировано"; setTimeout(() => (b.textContent = "Копировать"), 1500); } }, "Копировать");
+      const b = h("button", { class: "copy-code", onclick: async () => { const ok = await copyText(pre.innerText.replace(/Копировать$/, "")); if (ok) { b.textContent = "Скопировано"; setTimeout(() => (b.textContent = "Копировать"), 1500); } } }, "Копировать");
       pre.append(b);
     });
     div.querySelectorAll("a").forEach((a) => {
@@ -115,7 +136,7 @@
     const text = r.text || "Для этого ответа строк в журнале нет (журнал появился в новой версии, старые ответы в нём не записаны).";
     const pre = h("pre", { class: "log", style: "max-height:60vh" }, text);
     const ok = await dialog({ title: "Лог ответа" + (r.runs.length ? " " + r.runs.join(", ") : ""), body: h("div", {}, h("p", { class: "status-note" }, "Файл: " + r.file), pre), ok: "Скопировать", cancel: "Закрыть" });
-    if (ok) { navigator.clipboard.writeText(text); toast("Скопировано. Пришли это мне."); }
+    if (ok) copyText(text, "Скопировано. Пришли это мне.");
   }
 
   const engineLabel = (e) => !e ? "?" : e.label + (e.provider === "hermes" || e.provider === "claude-code" ? "" : e.free ? " · бесплатно" : ` · $${e.price_in}/$${e.price_out}`);
@@ -283,8 +304,15 @@
   }
 
   // ------------------------------------------------------------ композер
-  function composer({ onSend, onStop, running, disabled, placeholder, uploads }) {
+  const snippet = (t, n = 220) => { t = String(t || "").replace(/\s+/g, " ").trim(); return t.length > n ? t.slice(0, n) + "…" : t; };
+
+  function composer({ onSend, onStop, running, disabled, placeholder, uploads, quote, onClearQuote }) {
     const chips = h("div", { class: "chips" });
+    const quoteBar = quote ? h("div", { class: "reply-bar" },
+      h("div", { class: "grow" },
+        h("div", { class: "reply-label" }, "↪ Ответ на " + (quote.role === "user" ? "твоё сообщение" : "сообщение ассистента")),
+        h("div", { class: "reply-text" }, snippet(quote.text, 300))),
+      h("button", { class: "icon-btn", title: "Не отвечать на это сообщение (Esc)", onclick: () => onClearQuote && onClearQuote() }, "✕")) : null;
     const ta = h("textarea", { rows: 1, placeholder: placeholder || "Напиши сообщение…", value: S.draft.text });
     const fileIn = h("input", { type: "file", multiple: true, class: "hidden" });
     const sendBtn = h("button", { class: "send-btn" + (running ? " stop" : ""), title: running ? "Стоп" : "Отправить (Enter)" }, running ? "■" : "↑");
@@ -317,11 +345,14 @@
       onSend(text, ids, atts);
     };
     ta.addEventListener("input", () => { S.draft.text = ta.value; autosize(); sync(); });
-    ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && window.innerWidth > 820) { e.preventDefault(); send(); } });
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && window.innerWidth > 820) { e.preventDefault(); send(); }
+      else if (e.key === "Escape" && quote && onClearQuote) { e.preventDefault(); onClearQuote(); }
+    });
     ta.addEventListener("paste", (e) => { const fs = [...(e.clipboardData?.files || [])]; if (fs.length) { e.preventDefault(); addFiles(fs); } });
     fileIn.addEventListener("change", () => { addFiles([...fileIn.files]); fileIn.value = ""; });
     sendBtn.addEventListener("click", send);
-    const box = h("div", { class: "composer" }, chips, ta,
+    const box = h("div", { class: "composer" }, quoteBar, chips, ta,
       h("div", { class: "row" },
         h("button", { class: "icon-btn", title: "Прикрепить файл", onclick: () => fileIn.click() }, "📎"), fileIn,
         h("span", { class: "slot-a" }), h("span", { class: "slot-b" }), h("span", { class: "slot-c" }),
@@ -420,13 +451,33 @@
       return el;
     }
 
+    // «Ответить»: если в сообщении выделен кусок — цитируем его, иначе всё сообщение.
+    function selectionIn(el) {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !el) return "";
+      return el.contains(sel.anchorNode) && el.contains(sel.focusNode) ? sel.toString().trim() : "";
+    }
+    function replyBtn(m, getEl) {
+      let picked = "";
+      return h("button", { title: "Ответить на это сообщение (можно сначала выделить кусок текста)",
+        onmousedown: () => { picked = selectionIn(getEl()); },
+        onclick: () => { const text = picked || selectionIn(getEl()) || m.content; picked = ""; setReply({ id: String(m.id), role: m.role, text }); } }, "Ответить");
+    }
+
     function msgView(m, isLast) {
       if (m.role === "user") {
-        return h("div", { class: "msg user" },
+        const rt = m.reply_to && m.reply_to.text ? m.reply_to : null;
+        const uel = h("div", { class: "msg user", "data-id": m.id },
+          rt ? h("div", { class: "reply-quote", title: rt.id ? "Показать исходное сообщение" : "",
+            onclick: () => { const src = rt.id && list.querySelector(`[data-id="${CSS.escape(rt.id)}"]`); if (src) { src.scrollIntoView({ behavior: "smooth", block: "center" }); src.classList.add("flash"); setTimeout(() => src.classList.remove("flash"), 1400); } } },
+            "↪ " + snippet(rt.text)) : null,
           m.attachments && m.attachments.length ? h("div", { class: "atts" }, m.attachments.map((a) => h("a", { class: "att", href: "/api/uploads/" + a.id, target: "_blank" },
             a.is_image ? h("img", { src: "/api/uploads/" + a.id, alt: a.name }) : "📄", a.name))) : null,
           m.content ? h("div", { class: "bubble" }, m.content) : null,
-          h("div", { class: "msg-actions" }, h("button", { onclick: () => { navigator.clipboard.writeText(m.content); toast("Скопировано"); } }, "Копировать")));
+          h("div", { class: "msg-actions" },
+            m.content ? h("button", { title: "Скопировать текст сообщения", onclick: () => copyText(m.content) }, "Копировать") : null,
+            m.content ? replyBtn(m, () => uel) : null));
+        return uel;
       }
       const ag = agentById(m.agent_id), en = m.engine_id === "brief" ? { label: "утренняя сводка" } : engineById(m.engine_id);
       const body = m.content ? md(m.content) : (m.status === "streaming" ? h("div", { class: "thinking" }, h("i"), h("i"), h("i")) : h("div", { class: "status-note" }, m.status === "stopped" ? "Остановлено" : "Пустой ответ"));
@@ -437,7 +488,8 @@
         body,
         m.status === "stopped" ? h("div", { class: "status-note" }, "Ответ остановлен") : null,
         m.status !== "streaming" ? h("div", { class: "msg-actions" },
-          h("button", { onclick: () => { navigator.clipboard.writeText(m.content); toast("Скопировано"); } }, "Копировать"),
+          m.content ? h("button", { title: "Скопировать текст ответа", onclick: () => copyText(m.content) }, "Копировать") : null,
+          m.content ? replyBtn(m, () => el) : null,
           isLast && m.engine_id === "brief" ? h("button", { onclick: () => runBrief() }, "Собрать сводку заново")
             : isLast ? h("button", { onclick: () => sendMsg("", [], [], true) }, "Ответить заново") : null,
           S.me.role === "admin" && m.engine_id !== "brief" && !String(m.id).startsWith("live") ? h("button", { title: "Что делал этот ответ по шагам", onclick: () => showMsgLog(m.id) }, "Лог") : null) : null);
@@ -446,7 +498,9 @@
 
     async function sendMsg(text, ids, atts, retry = false) {
       if (running) return;
-      if (!retry) chat.messages.push({ id: "tmp" + Date.now(), role: "user", content: text, attachments: atts.map((a) => ({ id: a.id, name: a.name, is_image: a.is_image })) });
+      const reply = retry ? null : replyTo;
+      if (reply) replyTo = null;
+      if (!retry) chat.messages.push({ id: "tmp" + Date.now(), role: "user", content: text, reply_to: reply, attachments: atts.map((a) => ({ id: a.id, name: a.name, is_image: a.is_image })) });
       else if (chat.messages.length && chat.messages[chat.messages.length - 1].role === "assistant") chat.messages.pop();
       const live = { id: "live", role: "assistant", content: "", tools: [], status: "streaming", agent_id: chat.agent_id, engine_id: chat.engine_id,
         runInfo: { t0: Date.now(), step: "отправляю запрос", stepT0: Date.now(), lastAt: Date.now() } };
@@ -457,7 +511,7 @@
       let pending = false;
       const schedule = () => { if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; redraw(); }); } };
       try {
-        const r = await api(`/api/chats/${chat.id}/send`, { method: "POST", body: { content: text, upload_ids: ids, retry }, raw: true });
+        const r = await api(`/api/chats/${chat.id}/send`, { method: "POST", body: { content: text, upload_ids: ids, retry, reply_to: reply ? { id: String(reply.id).startsWith("tmp") || String(reply.id).startsWith("live") ? "" : reply.id, role: reply.role, text: reply.text } : null }, raw: true });
         if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.detail || "Ошибка " + r.status); }
         const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
         for (;;) {
@@ -495,6 +549,13 @@
     }
 
     let box;
+    let replyTo = null;
+    function setReply(q) {
+      replyTo = q && q.text && q.text.trim() ? q : null;
+      const fresh = buildComposer();
+      box.replaceWith(fresh); box = fresh;
+      box.focus();
+    }
     function setRunning(v) {
       running = v;
       const fresh = buildComposer();
@@ -502,7 +563,7 @@
       if (!v) box.focus();
     }
     function buildComposer() {
-      const b = composer({ uploads, running, onStop: async () => { await api(`/api/chats/${chat.id}/stop`, { method: "POST" }).catch(() => {}); }, onSend: (t, ids, atts) => sendMsg(t, ids, atts) });
+      const b = composer({ uploads, running, quote: replyTo, onClearQuote: () => setReply(null), onStop: async () => { await api(`/api/chats/${chat.id}/stop`, { method: "POST" }).catch(() => {}); }, onSend: (t, ids, atts) => sendMsg(t, ids, atts) });
       b.querySelector(".slot-a").append(agentSelect(chat.agent_id, async (v) => { chat = Object.assign(chat, await api("/api/chats/" + chat.id, { method: "PATCH", body: { agent_id: v } })); toast("Агент: " + (agentById(v)?.title || v)); }));
       b.querySelector(".slot-b").append(engineSelect(chat.engine_id, async (v) => {
         try { Object.assign(chat, await api("/api/chats/" + chat.id, { method: "PATCH", body: { engine_id: v } })); toast("Модель: " + (engineById(v)?.label || v)); }
@@ -1018,15 +1079,18 @@
   }
 
   async function adminStatus() {
-    const s = await api("/api/admin/status");
-    const log = h("pre", { class: "log" }, s.registry.log);
+    let s;
+    try { s = await api("/api/admin/status"); }
+    catch (e) { return h("div", { class: "notice warn" }, "Не удалось проверить состояние: " + e.message + " Открой вкладку «Логи», там подробности."); }
+    s.hermes = s.hermes || {}; s.claude_code = s.claude_code || {}; s.registry = s.registry || {};
+    const log = h("pre", { class: "log" }, s.registry.log || s.registry.error || "Пусто");
     const row = (title, ok, text) => h("div", { class: "list-row" }, h("div", { class: "grow" }, h("b", {}, title), h("div", { class: "sub" }, text)), h("span", { class: "badge " + (ok ? "ok" : "bad") }, ok ? "работает" : "нет"));
     const cc = s.claude_code;
     return h("div", {},
       h("div", { class: "list" },
         row("Hermes", s.hermes.ok, `${s.hermes.url} · режим ${s.hermes.mode}` + (s.hermes.error ? " · " + s.hermes.error : "") + (s.hermes.key_problem ? " · ключ не подходит" : "")),
-        row("Claude Code (подписка)", cc.enabled && cc.found, !cc.enabled ? "Выключен (CLAUDE_CODE_ENABLED=false)" : cc.found ? `${cc.path} · ${cc.version || ""}` : "Программа claude не найдена"),
-        row("Набор агентов", s.registry.ok, s.registry.dir)),
+        row("Claude Code (подписка)", cc.enabled && cc.found, !cc.enabled ? "Выключен (CLAUDE_CODE_ENABLED=false)" : cc.found ? `${cc.path} · ${cc.version || ""}` + (cc.error ? " · " + cc.error : "") : "Программа claude не найдена" + (cc.error ? " · " + cc.error : "")),
+        row("Набор агентов", s.registry.ok, (s.registry.dir || "") + (s.registry.ok ? "" : " · проверка нашла проблему, смотри ниже"))),
       h("h3", { style: "margin:18px 0 6px" }, "Проверка набора"), log,
       h("div", { class: "btn-row" },
         h("button", { class: "btn", onclick: async () => { try { const r = await api("/api/admin/rebuild", { method: "POST" }); log.textContent = r.log; toast("Реестр пересобран"); } catch (e) { log.textContent = e.message; } } }, "Пересобрать реестр"),
@@ -1058,7 +1122,7 @@
       active,
       h("div", { class: "btn-row", style: "flex-wrap:wrap;margin-bottom:8px" }, mode, runIn,
         h("button", { class: "btn", onclick: load }, "Обновить"),
-        h("button", { class: "btn", onclick: () => { navigator.clipboard.writeText(text); toast("Скопировано"); } }, "Скопировать"),
+        h("button", { class: "btn", onclick: () => copyText(text) }, "Скопировать"),
         h("a", { class: "btn", href: "/api/admin/logs/download", download: "" }, "Скачать файл"),
         h("button", { class: "btn", onclick: async () => { try { const r = await api("/api/admin/logs/open", { method: "POST" }); toast("Открыл папку " + r.dir, 4000); } catch (e) { toast(e.message, 6000); } } }, "Открыть папку")),
       pre, info);

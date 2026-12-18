@@ -5,6 +5,7 @@
 в my-duet/.history/ и пересобирает registry.json скриптом extras/registry/build_registry.py.
 """
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -205,9 +206,35 @@ def rebuild(check_only: bool = False) -> tuple[bool, str]:
     script = ROOT / "extras" / "registry" / "build_registry.py"
     if not script.exists():
         return False, "Нет extras/registry/build_registry.py в наборе my-duet"
-    args = [sys.executable, "-I", str(script)] + (["--check"] if check_only else [])
-    r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", timeout=120)
-    return r.returncode == 0, (r.stdout + r.stderr).strip()
+    # -X utf8: на Windows дочерний Python иначе пишет русский текст в кодировке системы (cp1251 и т.п.),
+    # а мы читаем как UTF-8 — это и роняло вкладку «Состояние» с ошибкой 500.
+    exe = sys.executable
+    if exe.lower().endswith("pythonw.exe"):
+        console = exe[:-len("pythonw.exe")] + "python.exe"
+        exe = console if Path(console).exists() else exe
+    args = [exe, "-I", "-X", "utf8", str(script)] + (["--check"] if check_only else [])
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    try:
+        r = subprocess.run(args, capture_output=True, timeout=120, env=env,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        return False, "Проверка набора не уложилась в 2 минуты (extras/registry/build_registry.py)"
+    except OSError as exc:
+        return False, f"Не смог запустить проверку набора: {exc}"
+    return r.returncode == 0, (_decode(r.stdout) + _decode(r.stderr)).strip()
+
+
+def _decode(b: bytes) -> str:
+    """UTF-8, а если нет — кодировка системы; ничего не роняет."""
+    if not b:
+        return ""
+    import locale
+    for enc in ("utf-8", locale.getpreferredencoding(False) or "utf-8"):
+        try:
+            return b.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            pass
+    return b.decode("cp1251", "replace")
 
 
 def _write_checked(path: Path, text: str) -> str:

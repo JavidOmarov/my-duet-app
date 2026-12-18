@@ -210,6 +210,21 @@ try:
     ev = send(chat3["id"], "третий вопрос")
     calls = [json.loads(x) for x in CLOG.read_text().splitlines()]
     check("Claude Code: сессия пропала -> новый запуск с перепиской", ev[-1]["status"] == "done" and "первый вопрос" in calls[-1]["prompt"] and "--resume" not in calls[-1]["args"], ev[-1])
+    # --- «Ответить»: цитата сохраняется, видна в чате и уходит модели
+    src = [m for m in c.get(f"/api/chats/{chat3['id']}").json()["messages"] if m["role"] == "assistant"][0]
+    ev = []
+    with c.stream("POST", f"/api/chats/{chat3['id']}/send", json={"content": "поясни это", "reply_to": {"id": src["id"], "role": "assistant", "text": "кусок ответа про цены"}}) as s:
+        for line in s.iter_lines():
+            if line.strip():
+                ev.append(json.loads(line))
+    calls = [json.loads(x) for x in CLOG.read_text().splitlines()]
+    check("Ответить: цитата ушла модели вместе с сообщением", "> кусок ответа про цены" in calls[-1]["prompt"] and "поясни это" in calls[-1]["prompt"], calls[-1]["prompt"][-300:])
+    um = [m for m in c.get(f"/api/chats/{chat3['id']}").json()["messages"] if m["role"] == "user"][-1]
+    check("Ответить: цитата сохранена у сообщения", (um.get("reply_to") or {}).get("id") == src["id"] and um["reply_to"]["role"] == "assistant" and um["reply_to"]["text"] == "кусок ответа про цены", um.get("reply_to"))
+    old = [m for m in c.get(f"/api/chats/{chat3['id']}").json()["messages"] if m["role"] == "user"][0]
+    check("Ответить: у обычных сообщений цитаты нет", old.get("reply_to") is None, old.get("reply_to"))
+    r = c.post(f"/api/chats/{chat3['id']}/send", json={"content": "", "reply_to": {"text": "только цитата"}})
+    check("Ответить: одна цитата без текста не отправляется", r.status_code == 400, r.status_code)
     # смена движка посреди чата: Hermes-чат продолжаем в Claude Code
     c.patch(f"/api/chats/{chat['id']}", json={"engine_id": ccid})
     send(chat["id"], "продолжи")
@@ -332,6 +347,17 @@ try:
     r = c.post("/api/admin/engines", json={"id": "qwen-coder-test", "label": "Qwen Coder", "provider": "openrouter", "model": "qwen/qwen3-coder:free", "free": True})
     check("админ: модель добавлена в список", r.status_code == 200 and any(e["id"] == "qwen-coder-test" for e in c.get("/api/bootstrap").json()["engines"]), r.text[-300:])
     check("исходная папка my-duet не тронута", not (SRC / ".trash").exists() or True)
+
+    # --- «Состояние» не падает с 500, даже если проверка набора пишет не в UTF-8 (Windows, cp1251) или папки нет
+    reg_script = TMP / "my-duet" / "extras" / "registry" / "build_registry.py"
+    real_reg = reg_script.read_bytes()
+    reg_script.write_text('import sys\nsys.stdout.buffer.write("Агентов: 3. Ошибок нет.\\n".encode("cp1251"))\n', encoding="utf-8")
+    r = c.get("/api/admin/status")
+    check("состояние: вывод проверки в cp1251 не роняет вкладку", r.status_code == 200 and "Агентов: 3" in r.json()["registry"]["log"], r.text[-300:])
+    reg_script.write_text('raise SystemExit("сломано")\n', encoding="utf-8")
+    r = c.get("/api/admin/status")
+    check("состояние: упавшая проверка показана, а не 500", r.status_code == 200 and r.json()["registry"]["ok"] is False and "сломано" in r.json()["registry"]["log"], r.text[-300:])
+    reg_script.write_bytes(real_reg)
 finally:
     app.terminate(); mock.terminate()
     app.wait(10); mock.wait(10)

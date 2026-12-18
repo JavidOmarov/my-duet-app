@@ -46,6 +46,50 @@ def self_update():
     return msg
 
 
+def _win_copy(text):
+    """Копирует текст в буфер Windows напрямую (запасной путь, если в окне не сработал буфер браузера)."""
+    import ctypes
+    from ctypes import wintypes
+    k32, u32 = ctypes.windll.kernel32, ctypes.windll.user32
+    k32.GlobalAlloc.restype = wintypes.HGLOBAL
+    k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    k32.GlobalLock.restype = wintypes.LPVOID
+    k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    data = (text + "\0").encode("utf-16-le")
+    for _ in range(10):
+        if u32.OpenClipboard(None):
+            break
+        time.sleep(0.05)
+    else:
+        return False
+    try:
+        u32.EmptyClipboard()
+        h = k32.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
+        p = k32.GlobalLock(h)
+        ctypes.memmove(p, data, len(data))
+        k32.GlobalUnlock(h)
+        return bool(u32.SetClipboardData(13, h))  # CF_UNICODETEXT
+    finally:
+        u32.CloseClipboard()
+
+
+class WindowApi:
+    """То, что страница может попросить у окна: window.pywebview.api.copy_text(текст)."""
+
+    def copy_text(self, text):
+        try:
+            return _win_copy(str(text)) if os.name == "nt" else False
+        except Exception as exc:
+            try:
+                from server import runlog
+                runlog.warn(f"окно: не удалось скопировать в буфер ({exc})")
+            except Exception:
+                pass
+            return False
+
+
 def fail(text):
     log = os.path.join(HERE, "desktop-error.log")
     with open(log, "w", encoding="utf-8") as f:
@@ -89,7 +133,9 @@ try:
     else:
         fail("Сервер не ответил за 30 секунд. Запусти run.bat и посмотри ошибку в окне.")
 
-    webview.create_window("My Duet", url, width=1280, height=850, min_size=(800, 600))
+    # text_select=True: иначе pywebview запрещает выделять текст, и Ctrl+C не работает.
+    webview.create_window("My Duet", url, width=1280, height=850, min_size=(800, 600),
+                          text_select=True, js_api=WindowApi())
     runlog.info("окно: открываю окно My Duet")
     webview.start(private_mode=False, storage_path=os.path.join(str(config.DATA_DIR), "window"))
     runlog.info("окно: закрыто, останавливаю сервер")

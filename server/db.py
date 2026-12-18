@@ -91,6 +91,13 @@ def _connect() -> sqlite3.Connection:
 
 _conn = _connect()
 _conn.executescript(SCHEMA)
+# Новые колонки для старых баз: добавляем, если их ещё нет.
+_MIGRATIONS = {"messages": {"reply_to": "TEXT NOT NULL DEFAULT ''"}}
+for _table, _cols in _MIGRATIONS.items():
+    _have = {r[1] for r in _conn.execute(f"PRAGMA table_info({_table})").fetchall()}
+    for _col, _decl in _cols.items():
+        if _col not in _have:
+            _conn.execute(f"ALTER TABLE {_table} ADD COLUMN {_col} {_decl}")
 _conn.commit()
 
 
