@@ -122,6 +122,83 @@ logp.write_text(
 got = vision.vision_log_lines(time.time() - 5, path=logp)
 check("журнал Hermes: старые строки и чужие не берутся", len(got) == 2 and "503" in got[0] and "exhausted" in got[1], got)
 
+# 12. Чтение фото в приложении: очередь моделей, два круга, дневной лимит, ошибка внутри ответа 200.
+import asyncio  # noqa: E402
+import json  # noqa: E402
+import httpx  # noqa: E402
+
+vision._MODELS_CACHE.update(at=time.time(), data={
+    "nvidia/nemotron-3.5-super-vl:free": {"in": ["text", "image"], "out": ["text"]},
+    "google/gemma-4-31b-it:free": {"in": ["text", "image"], "out": ["text"]},
+    "z/other-vl:free": {"in": ["image", "text"], "out": ["text"]},
+    "openai/gpt-vision-paid": {"in": ["text", "image"], "out": ["text"]},
+    "nvidia/nemotron-3-ultra-550b-a55b:free": {"in": ["text"], "out": ["text"]},
+    "anthropic/claude-x": {"in": ["text", "image"], "out": ["text"]},
+})
+hp = tmpfile(base)
+os.environ["HERMES_CONFIG_DIR"] = str(hp.parent)
+vision.config.HERMES_CONFIG_DIR = str(hp.parent)
+order = asyncio.run(vision.reader_models())
+check("очередь: модель Hermes для картинок первой, потом бесплатные, платной нет, в конце openrouter/free",
+      order[0] == "nvidia/nemotron-3.5-super-vl:free" and "openai/gpt-vision-paid" not in order and order[-1] == "openrouter/free"
+      and "z/other-vl:free" in order and "nvidia/nemotron-3-ultra-550b-a55b:free" not in order, order)
+check("видит ли модель картинки: Nemotron Ultra — нет, Claude — да, незнакомая — неизвестно",
+      asyncio.run(vision.model_sees_images("nvidia/nemotron-3-ultra-550b-a55b:free")) is False
+      and asyncio.run(vision.model_sees_images("anthropic/claude-x")) is True
+      and asyncio.run(vision.model_sees_images("x/unknown")) is None)
+
+img = Path(tempfile.mkdtemp()) / "p.png"
+img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+calls = []
+SCRIPT = {}
+
+
+def handler(request):
+    body = json.loads(request.content)
+    m = body["model"]
+    calls.append(m)
+    step = SCRIPT.get(m, [])
+    n = sum(1 for c in calls if c == m)
+    st, payload = step[min(n, len(step)) - 1] if step else (404, {"error": {"message": "no"}})
+    return httpx.Response(st, json=payload)
+
+
+real_client = httpx.AsyncClient
+
+
+def fake_client(*a, **k):
+    k["transport"] = httpx.MockTransport(handler)
+    return real_client(*a, **k)
+
+
+vision.httpx.AsyncClient = fake_client
+busy = (429, {"error": {"message": "Provider returned error", "metadata": {"raw": "temporarily rate-limited upstream"}}})
+ok = (200, {"model": "m", "choices": [{"message": {"content": "Шкаф"}}]})
+SCRIPT.clear()
+SCRIPT.update({"a:free": [busy, ok], "b:free": [(503, {"error": {"message": "overloaded"}})] * 2})
+calls.clear()
+r = asyncio.run(vision.describe_image(img, "p.png", "что это", key="k", models=["a:free", "b:free"], pause_sec=0))
+check("все заняты в первом круге -> второй круг, читает a", r["ok"] and r["text"] == "Шкаф" and calls == ["a:free", "b:free", "a:free"], (calls, r))
+SCRIPT.clear()
+SCRIPT.update({"a:free": [(429, {"error": {"message": "Rate limit exceeded: free-models-per-day"}})]})
+calls.clear()
+r = asyncio.run(vision.describe_image(img, "p.png", "", key="k", models=["a:free", "b:free"], pause_sec=0))
+check("дневной лимит: сразу стоп, без перебора", not r["ok"] and calls == ["a:free"] and "дневной лимит" in r["reason"], (calls, r))
+SCRIPT.clear()
+SCRIPT.update({"a:free": [(200, {"error": {"message": "upstream", "code": 502}})] * 2,
+               "b:free": [(404, {"error": {"message": "No endpoints found that support image input"}})],
+               "c:free": [ok]})
+calls.clear()
+r = asyncio.run(vision.describe_image(img, "p.png", "", key="k", models=["a:free", "b:free", "c:free"], pause_sec=0))
+check("ошибка внутри ответа 200 и 404 — следующая модель", r["ok"] and calls == ["a:free", "b:free", "c:free"], (calls, r))
+SCRIPT.clear()
+calls.clear()
+r = asyncio.run(vision.describe_image(img, "p.png", "", key="", models=["a:free"]))
+check("нет ключа — понятная причина, без запросов", not r["ok"] and not calls and "ключа" in r["reason"], r)
+vision._save_description(img, "c:free", "Шкаф")
+check("описание сохранено рядом с файлом", (vision.cached_description(img) or {}).get("text") == "Шкаф")
+vision.httpx.AsyncClient = real_client
+
 bad = [n for n, ok in results if not ok]
 print(f"\n{len(results) - len(bad)} из {len(results)} проверок прошли.")
 sys.exit(1 if bad else 0)

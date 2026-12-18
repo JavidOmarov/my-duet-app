@@ -150,6 +150,13 @@ async def or_credits(req: Request):
 
 # --- поддельный OpenRouter для утренней сводки: обычный (не потоковый) ответ
 OR_FAIL = {"on": False}
+VISION_MODE = {"day_limit": False}
+
+
+@app.post("/_vision_day_limit")
+async def vision_day_limit(req: Request):
+    VISION_MODE["day_limit"] = bool((await req.json()).get("on"))
+    return {"ok": True}
 
 
 @app.post("/or/chat/completions")
@@ -157,6 +164,22 @@ async def or_chat(req: Request):
     if req.headers.get("authorization") != f"Bearer {OR_KEY}":
         return JSONResponse({"error": {"message": "bad key"}}, status_code=401)
     body = await req.json()
+    msgs = body.get("messages") or []
+    if any(isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"]) for m in msgs):
+        # Чтение фото: NVIDIA — 503 (как у Javid), Gemma — 429 upstream, третья модель читает.
+        model = body.get("model")
+        LOG.append({"or_vision": model})
+        if VISION_MODE["day_limit"]:
+            return JSONResponse({"error": {"message": "Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day", "code": 429}}, status_code=429)
+        if model == "nvidia/nemotron-3.5-super-vl:free":
+            return JSONResponse({"error": {"message": "Provider returned error", "code": 503, "metadata": {
+                "raw": '{"error":{"message":"content safety screening is temporarily unavailable"}}', "provider_name": "Nvidia"}}}, status_code=503)
+        if model == "google/gemma-4-31b-it:free":
+            return JSONResponse({"error": {"message": "Provider returned error", "code": 429, "metadata": {
+                "raw": "google/gemma-4-31b-it:free is temporarily rate-limited upstream."}}}, status_code=429)
+        if model == "acme/vision-lite:free":
+            return {"model": model, "choices": [{"message": {"role": "assistant", "content": "На картинке серверный шкаф, надпись RACK-42."}}]}
+        return JSONResponse({"error": {"message": "No endpoints found that support image input", "code": 404}}, status_code=404)
     LOG.append({"or_chat": body})
     if OR_FAIL["on"]:
         return JSONResponse({"error": {"message": "Rate limit exceeded: free-models-per-day"}}, status_code=429,

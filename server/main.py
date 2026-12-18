@@ -483,8 +483,20 @@ def _project_context(pid: str) -> str:
     return "\n".join(out)
 
 
-def _attachment_block(att: list[dict], include_images: bool) -> tuple[str, list[dict]]:
-    """Текст вложений для сообщения и список картинок (data URL) для последнего сообщения."""
+def _image_text(name: str, path: Path, d: dict) -> str:
+    if d.get("ok") or d.get("text"):
+        return (f"<image name=\"{name}\" path=\"{path}\" read_by=\"{d.get('model', '')}\">\n"
+                f"[Ты эту картинку не видишь. Ниже её описание от модели для картинок, отвечай по нему.]\n"
+                f"{d['text']}\n</image>")
+    return (f"[картинка: {name}, путь: {path}. Прочитать её не получилось: {d.get('reason', 'ошибка')}. "
+            f"Скажи пользователю об этом коротко, без технических подробностей, и предложи прислать фото ещё раз "
+            f"через минуту. Не выдумывай, что на ней.]")
+
+
+def _attachment_block(att: list[dict], include_images: bool, descs: dict | None = None) -> tuple[str, list[dict]]:
+    """Текст вложений и список картинок (data URL) для последнего сообщения.
+    descs — что приложение само прочитало на картинках этого сообщения (путь -> результат). У старых сообщений
+    берётся сохранённое описание, если оно есть."""
     text_parts, images = [], []
     for a in att:
         path = Path(a.get("path", ""))
@@ -492,6 +504,10 @@ def _attachment_block(att: list[dict], include_images: bool) -> tuple[str, list[
             text_parts.append(f"[вложение {a['name']} не найдено]")
             continue
         if files.is_image(a["name"]):
+            d = (descs or {}).get(str(path)) if include_images else vision.cached_description(path)
+            if d:
+                text_parts.append(_image_text(a["name"], path, d))
+                continue
             if include_images:
                 images.append({"type": "image_url", "image_url": {"url": files.image_data_url(path, a["name"])}})
             text_parts.append(f"[картинка: {a['name']}, путь: {path}]")
@@ -521,7 +537,7 @@ def _with_quote(m: dict) -> str:
     return f"[Пользователь отвечает на {whose}, цитата:]\n{quoted}\n\n{content}".strip()
 
 
-def _openai_messages(chat: dict, user: dict, history: list[dict]) -> list[dict]:
+def _openai_messages(chat: dict, user: dict, history: list[dict], descs: dict | None = None) -> list[dict]:
     msgs = [{"role": "system", "content": _system_prompt(chat, user)}]
     last_user = max((i for i, m in enumerate(history) if m["role"] == "user"), default=-1)
     for i, m in enumerate(history):
@@ -530,7 +546,7 @@ def _openai_messages(chat: dict, user: dict, history: list[dict]) -> list[dict]:
         att = json.loads(m.get("attachments") or "[]")
         content = _with_quote(m)
         if att and m["role"] == "user":
-            block, images = _attachment_block(att, include_images=(i == last_user))
+            block, images = _attachment_block(att, include_images=(i == last_user), descs=descs)
             content = (content + "\n\n" + block).strip()
             if images:
                 msgs.append({"role": "user", "content": [{"type": "text", "text": content}] + images})
@@ -620,7 +636,8 @@ async def _run_chat(chat: dict, user: dict, msg_id: str, run: dict) -> None:
                 if not retry:
                     break
         else:
-            msgs = _openai_messages(chat, user, history)
+            descs = await _read_images(history, engine, run, trace)
+            msgs = _openai_messages(chat, user, history, descs)
             n_img = vision.has_images(msgs)
             img_since = time.time()
             if n_img:
@@ -636,6 +653,7 @@ async def _run_chat(chat: dict, user: dict, msg_id: str, run: dict) -> None:
             finally:
                 if n_img:
                     _log_vision(trace, img_since)
+                _log_prompt_size(trace, msgs, run.get("usage"))
     except asyncio.CancelledError:
         status = "stopped"
         trace.line(f"остановлено на шаге «{trace.step_name}»", 30)
@@ -646,6 +664,8 @@ async def _run_chat(chat: dict, user: dict, msg_id: str, run: dict) -> None:
         await _publish(run, {"type": "error", "message": error})
     finally:
         dog.cancel()
+        if run.get("extra_tools"):
+            tools = run["extra_tools"] + tools
         trace.finish(status, error)
         if status == "error" and error and error not in text:
             text = (text + "\n\n" if text else "") + f"⚠️ {error}"
@@ -657,6 +677,68 @@ async def _run_chat(chat: dict, user: dict, msg_id: str, run: dict) -> None:
         db.ex("UPDATE chats SET updated_at = ? WHERE id = ?", (db.now(), chat["id"]))
         await _publish(run, {"type": "end", "status": status, "message_id": msg_id})
         RUNS.pop(chat["id"], None)
+
+
+async def _read_images(history: list[dict], engine: dict | None, run: dict, trace) -> dict:
+    """Фото из нового сообщения читает само приложение: бесплатные модели OpenRouter по очереди.
+    Модели (через Hermes) уходит текст-описание. Если основная модель сама видит картинки — фото идёт ей как есть."""
+    mode = vision.in_app_mode()
+    if mode == "off":
+        return {}
+    last = next((m for m in reversed(history) if m["role"] == "user"), None)
+    if not last:
+        return {}
+    att = [a for a in json.loads(last.get("attachments") or "[]")
+           if files.is_image(a.get("name", "")) and Path(a.get("path", "")).exists()]
+    if not att:
+        return {}
+    e = engine or {}
+    main_model = e.get("model") if e.get("model") and e.get("provider") not in ("hermes", "claude-code") else ""
+    if not main_model:
+        main_model = usage.hermes_default_model().get("model") or ""
+    sees = await vision.model_sees_images(main_model)
+    if mode == "auto" and sees:
+        trace.line(f"картинки: основная модель {main_model} сама видит картинки, отправляю фото ей как есть")
+        return {}
+    key = usage.openrouter_key()[0]
+    models = await vision.reader_models()
+    trace.line(f"картинки: основная модель {main_model or 'неизвестна'} "
+               f"{'картинки не видит' if sees is False else 'неизвестно, видит ли картинки'}; читаю фото сам, "
+               f"бесплатные модели по очереди: {', '.join(models)}")
+    out = {}
+    for a in att:
+        path = Path(a["path"])
+
+        async def on_try(model, rnd, _name=a["name"]):
+            ev = {"type": "tool", "name": "читаю картинку", "detail": f"{_name}: {model}" + (" (второй круг)" if rnd == 2 else "")}
+            run.setdefault("extra_tools", []).append({"name": ev["name"], "detail": ev["detail"], "at": time.time()})
+            trace.event(ev)
+            await _publish(run, ev)
+
+        res = await vision.describe_image(path, a["name"], last.get("content") or "", key=key, models=models,
+                                          trace=trace, on_try=on_try)
+        if res.get("ok"):
+            vision._save_description(path, res["model"], res["text"])
+        else:
+            trace.line(f"картинка {a['name']} не прочитана: {res.get('reason')}", 40)
+        out[str(path)] = res
+    return out
+
+
+def _log_prompt_size(trace, msgs: list[dict], ev: dict | None) -> None:
+    """Сколько текста отправило приложение и сколько токенов насчитала модель. Большая разница — это не наша
+    переписка, а то, что Hermes добавляет сам: свой системный промпт с инструментами и свою историю этого чата
+    (с результатами инструментов), которую он хранит у себя и подставляет вместо присланной."""
+    u = (ev or {}).get("usage") or {}
+    pt = u.get("prompt_tokens") or u.get("input_tokens")
+    if not isinstance(pt, (int, float)) or not pt:
+        return
+    sent = engines._msg_chars(msgs)
+    est = int(sent / 3)  # грубо: ~3 символа на токен (русский текст)
+    if pt > max(30000, est * 3):
+        trace.line(f"размер запроса: приложение отправило ~{est} токенов ({sent} символов), модель получила {int(pt)}. "
+                   f"Остальное добавил Hermes: его системный промпт с инструментами и его собственная история этого чата "
+                   f"с результатами инструментов (HERMES_SEND_SESSION_ID в .env)", 30)
 
 
 def _log_vision(trace, since: float) -> None:

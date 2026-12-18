@@ -419,3 +419,248 @@ def has_images(messages: list[dict]) -> int:
         if isinstance(c, list):
             n += sum(1 for p in c if isinstance(p, dict) and p.get("type") in ("image_url", "input_image"))
     return n
+
+
+# ================================================================== чтение фото в самом приложении
+# Почему: Hermes после 429 у первой запасной модели ставит паузу на весь OpenRouter и до остальных
+# бесплатных моделей не доходит. Поэтому приложение само спрашивает бесплатные модели по очереди
+# (у каждой своя ошибка, общий провайдер не «выключается»), а модели отдаёт текст: описание фото.
+
+ROUTER_FREE = "openrouter/free"  # бесплатный маршрутизатор OpenRouter: сам выбирает бесплатную модель с картинками
+DESC_MAX = 6000
+_MODELS_CACHE: dict = {"at": 0.0, "data": None}
+
+
+def in_app_mode() -> str:
+    """auto — читать фото в приложении, если основная модель сама картинки не видит; always; off."""
+    v = os.environ.get("VISION_IN_APP", "auto").strip().lower()
+    return v if v in ("auto", "always", "off") else "auto"
+
+
+async def openrouter_models(timeout: float = 10) -> dict | None:
+    """id -> входы модели (text, image...). Кэш на 6 часов. None — список не получил."""
+    if _MODELS_CACHE["data"] is not None and time.time() - _MODELS_CACHE["at"] < 6 * 3600:
+        return _MODELS_CACHE["data"]
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            r = await client.get(f"{config.OPENROUTER_API_BASE}/models")
+            if r.status_code != 200:
+                return _MODELS_CACHE["data"]
+            data = r.json().get("data") or []
+    except Exception:
+        return _MODELS_CACHE["data"]
+    out = {}
+    for m in data:
+        if isinstance(m, dict) and m.get("id"):
+            arch = m.get("architecture") or {}
+            out[str(m["id"])] = {"in": list(arch.get("input_modalities") or []),
+                                 "out": list(arch.get("output_modalities") or ["text"])}
+    _MODELS_CACHE.update(at=time.time(), data=out)
+    return out
+
+
+def _is_free(model: str) -> bool:
+    return model.endswith(":free") or model == ROUTER_FREE
+
+
+async def model_sees_images(model: str) -> bool | None:
+    """True/False по списку OpenRouter; None — модель не нашлась или список не получен."""
+    if not model:
+        return None
+    models = await openrouter_models()
+    if not models or model not in models:
+        return None
+    return "image" in models[model]["in"]
+
+
+async def reader_models() -> list[str]:
+    """Порядок бесплатных моделей для чтения фото: модель Hermes для картинок, любимые, остальные, маршрутизатор."""
+    primary = ""
+    path = hermes_config_path()
+    if path:
+        try:
+            primary = str(read_vision_config(path).get("model") or "")
+        except Exception:
+            primary = ""
+    models = await openrouter_models()
+    avail = None if models is None else [m for m, v in models.items()
+                                         if m.endswith(":free") and "image" in v["in"] and "text" in v["out"]]
+    order: list[str] = []
+    if primary.endswith(":free") and (avail is None or primary in avail):
+        order.append(primary)
+    pref = [m for m in preferred_models() if m not in order]
+    order += [m for m in pref if avail is None or m in avail]
+    for m in (avail or []):
+        if m not in order and len(order) < 6:
+            order.append(m)
+    order = order[:6]
+    order.append(ROUTER_FREE)
+    return [m for m in order if _is_free(m)]
+
+
+def _desc_cache(path: Path) -> Path:
+    return path.with_name(path.name + ".myduet-vision.json")
+
+
+def cached_description(path: Path) -> dict | None:
+    p = _desc_cache(path)
+    if not p.is_file():
+        return None
+    try:
+        import json
+        d = json.loads(p.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) and d.get("text") else None
+    except Exception:
+        return None
+
+
+def _save_description(path: Path, model: str, text: str) -> None:
+    import json
+    try:
+        _desc_cache(path).write_text(json.dumps({"model": model, "text": text, "at": time.time()}, ensure_ascii=False),
+                                     encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _prompt(question: str, name: str) -> str:
+    q = (question or "").strip()[:1500] or "(вопроса нет, просто опиши)"
+    return ("Ты помогаешь ассистенту, который сам картинку не видит. Опиши картинку так, чтобы он мог ответить "
+            "пользователю, не глядя на неё.\n"
+            "1. Перепиши дословно весь текст на картинке: надписи, интерфейс, кнопки, цифры, код, ошибки, таблицы.\n"
+            "2. Опиши, что изображено: предметы, люди (без догадок о личности), расположение, цвета, важные детали.\n"
+            "3. Если это скриншот программы или сайта — какая программа, что открыто, что выделено.\n"
+            f"Файл: {name}. Вопрос пользователя к картинке: «{q}»\n"
+            "Пиши по-русски, без вступлений, только факты, которые видно.")
+
+
+def _err_kind(status: int, text: str) -> str:
+    low = text.lower()
+    if status == 429 and ("free-models-per-day" in low or "per-day" in low or "daily" in low):
+        return "day_limit"
+    if status in (401, 403):
+        return "key"
+    if status == 402:
+        return "balance"
+    if status == 429 or status >= 500 or status == 408:
+        return "busy"
+    return "skip"  # 400/404: модель картинку не приняла или её больше нет — просто следующая
+
+
+async def describe_image(path: Path, name: str, question: str, *, key: str, models: list[str], trace=None,
+                         on_try=None, deadline_sec: float = 150, pause_sec: float = 12, timeout: float = 70) -> dict:
+    """Пробует модели по очереди, два круга с паузой. -> {ok, text, model, tries:[...], reason}"""
+    from . import files
+    tries: list[dict] = []
+    if not key:
+        return {"ok": False, "tries": tries, "reason": "нет ключа OpenRouter (OPENROUTER_API_KEY ни в .env приложения, ни в .env Hermes)"}
+    t_end = time.monotonic() + deadline_sec
+    url = f"{config.OPENROUTER_API_BASE}/chat/completions"
+    body_img = {"type": "image_url", "image_url": {"url": _small_data_url(path, name) or files.image_data_url(path, name)}}
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+               "HTTP-Referer": "https://github.com/JavidOmarov/my-duet-app", "X-Title": "My Duet"}
+    stop_reason = ""
+
+    def note(msg, lvl=20):
+        if trace is not None:
+            trace.note(msg, lvl)
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=10)) as client:
+        for rnd in (1, 2):
+            busy_this_round = False
+            if rnd == 2:
+                left = t_end - time.monotonic()
+                if left < pause_sec + 10:
+                    break
+                note(f"картинка: все модели заняты, жду {pause_sec:.0f}s и пробую второй круг", 30)
+                await asyncio.sleep(pause_sec)
+            for model in models:
+                if time.monotonic() > t_end:
+                    stop_reason = "кончилось время на чтение картинки"
+                    break
+                if any(t["model"] == model and t["kind"] == "skip" for t in tries):
+                    continue
+                if on_try:
+                    await on_try(model, rnd)
+                t0 = time.monotonic()
+                payload = {"model": model, "max_tokens": 1500, "temperature": 0.2,
+                           "messages": [{"role": "user", "content": [{"type": "text", "text": _prompt(question, name)}, body_img]}]}
+                try:
+                    r = await client.post(url, json=payload, headers=headers)
+                    status, txt = r.status_code, r.text
+                except httpx.TimeoutException:
+                    status, txt = 408, "таймаут"
+                except httpx.HTTPError as exc:
+                    status, txt = 599, f"{type(exc).__name__}"
+                took = time.monotonic() - t0
+                text, got_model = "", model
+                if status == 200:
+                    try:
+                        j = r.json()
+                        if isinstance(j.get("error"), dict):  # OpenRouter иногда кладёт ошибку в ответ 200
+                            err = j["error"]
+                            status = int(err.get("code") or 502) if str(err.get("code") or "").isdigit() else 502
+                            txt = json_dumps(err)
+                        else:
+                            text = ((j.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                            got_model = j.get("model") or model
+                    except Exception:
+                        status, txt = 502, "ответ не JSON"
+                if status == 200 and text.strip():
+                    tries.append({"model": model, "status": 200, "kind": "ok", "sec": round(took, 1)})
+                    note(f"картинка: прочитала модель {got_model} за {took:.1f}s ({len(text)} символов)")
+                    return {"ok": True, "text": text.strip()[:DESC_MAX], "model": got_model, "tries": tries}
+                if status == 200:
+                    status, txt = 502, "пустой ответ"
+                kind = _err_kind(status, txt)
+                tries.append({"model": model, "status": status, "kind": kind, "sec": round(took, 1), "error": _short_err(txt)})
+                note(f"картинка: {model} — ошибка {status} за {took:.1f}s: {_short_err(txt)}", 30)
+                if kind == "day_limit":
+                    return {"ok": False, "tries": tries, "reason": "дневной лимит бесплатных запросов OpenRouter кончился "
+                                                                  "(он общий для всех бесплатных моделей, сброс в 00:00 UTC)"}
+                if kind == "key":
+                    return {"ok": False, "tries": tries, "reason": "OpenRouter не принял ключ"}
+                if kind == "balance":
+                    return {"ok": False, "tries": tries, "reason": "OpenRouter отказал из-за баланса (402)"}
+                if kind == "busy":
+                    busy_this_round = True
+            if stop_reason or not busy_this_round:
+                break
+    return {"ok": False, "tries": tries,
+            "reason": stop_reason or "все бесплатные модели для картинок сейчас заняты или недоступны"}
+
+
+def json_dumps(x) -> str:
+    import json
+    return json.dumps(x, ensure_ascii=False)
+
+
+def _short_err(txt: str) -> str:
+    """Самое полезное из ответа OpenRouter: metadata.raw или message, без лишнего."""
+    import json
+    try:
+        j = json.loads(txt)
+        err = j.get("error", j) if isinstance(j, dict) else {}
+        raw = ((err.get("metadata") or {}).get("raw")) if isinstance(err, dict) else None
+        msg = raw or (err.get("message") if isinstance(err, dict) else "") or txt
+        return str(msg)[:220]
+    except Exception:
+        return (txt or "")[:220]
+
+
+def _small_data_url(path: Path, name: str, max_bytes: int = 1_500_000, side: int = 1800) -> str:
+    """Большое фото с телефона уменьшаем (если стоит Pillow), чтобы не гонять мегабайты на каждую попытку."""
+    try:
+        if path.stat().st_size <= max_bytes:
+            return ""
+        import base64
+        import io
+        from PIL import Image
+        with Image.open(path) as im:
+            im = im.convert("RGB")
+            im.thumbnail((side, side))
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=85)
+        return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+    except Exception:
+        return ""

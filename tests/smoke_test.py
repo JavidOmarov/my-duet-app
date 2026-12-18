@@ -188,20 +188,44 @@ try:
           and len(list(HERMES_CFG.glob("config.yaml.bak-myduet-*"))) == 1, r)
     png = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
                         "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082")
-    upi = c.post("/api/uploads", files={"upload": ("image.png", png, "image/png")}).json()
-    ev = []
-    with c.stream("POST", f"/api/chats/{chat['id']}/send", json={"content": "что это", "upload_ids": [upi["id"]]}) as s:
-        for line in s.iter_lines():
-            if line.strip():
-                ev.append(json.loads(line))
+
+    def send_img(text):
+        upi = c.post("/api/uploads", files={"upload": ("image.png", png, "image/png")}).json()
+        ev = []
+        with c.stream("POST", f"/api/chats/{chat['id']}/send", json={"content": text, "upload_ids": [upi["id"]]}) as s:
+            for line in s.iter_lines():
+                if line.strip():
+                    ev.append(json.loads(line))
+        return ev
+
+    t0 = time.time()
+    ev = send_img("что это")
     check("картинки: ответ с фото пришёл", ev[-1].get("status") == "done", ev[-1])
+    tried = [x["or_vision"] for x in httpx.get(f"http://127.0.0.1:{MOCK_PORT}/_log").json() if "or_vision" in x]
+    check("картинки: приложение само пробует бесплатные модели по очереди: NVIDIA 503 -> Gemma 429 -> следующая",
+          tried[:3] == ["nvidia/nemotron-3.5-super-vl:free", "google/gemma-4-31b-it:free", "acme/vision-lite:free"], tried)
+    check("картинки: платная модель не пробовалась", "openai/gpt-9-vision" not in tried, tried)
     last_body = httpx.get(f"http://127.0.0.1:{MOCK_PORT}/_log").json()[-1]["body"]["messages"][-1]["content"]
-    check("картинки: фото ушло в Hermes как image_url", isinstance(last_body, list) and any(p.get("type") == "image_url" for p in last_body))
+    check("картинки: в Hermes ушло описание текстом, без самой картинки", isinstance(last_body, str) and "RACK-42" in last_body
+          and "read_by=\"acme/vision-lite:free\"" in last_body, str(last_body)[-300:])
+    check("картинки: в окне видно «читаю картинку»", any(e.get("type") == "tool" and e.get("name") == "читаю картинку" for e in ev), [e.get("type") for e in ev])
     run_id = next(e["run_id"] for e in ev if e["type"] == "start")
-    lg = c.get(f"/api/admin/logs?lines=400&run={run_id}").json()
-    lt = json.dumps(lg, ensure_ascii=False)
-    check("картинки: в журнале ответа видна основная модель, ошибка 503 и переход на запасную",
-          "картинок в сообщении: 1" in lt and "content safety screening" in lt and "fallback_chain[0]" in lt and "gemma-4-31b-it:free" in lt, lt[-600:])
+    lt = json.dumps(c.get(f"/api/admin/logs?lines=400&run={run_id}").json(), ensure_ascii=False)
+    check("картинки: в журнале каждая попытка и кто прочитал", "content safety screening" in lt and "rate-limited upstream" in lt
+          and "прочитала модель acme/vision-lite:free" in lt, lt[-600:])
+    n_before = len(tried)
+    send_img_text = c.post(f"/api/chats/{chat['id']}/send", json={"content": "а сколько там юнитов?"})
+    tried2 = [x["or_vision"] for x in httpx.get(f"http://127.0.0.1:{MOCK_PORT}/_log").json() if "or_vision" in x]
+    hist = httpx.get(f"http://127.0.0.1:{MOCK_PORT}/_log").json()[-1]["body"]["messages"]
+    check("картинки: в следующем сообщении описание старого фото берётся из сохранённого, без новых запросов",
+          len(tried2) == n_before and any("RACK-42" in (m["content"] if isinstance(m["content"], str) else "") for m in hist), (len(tried2), n_before))
+    httpx.post(f"http://127.0.0.1:{MOCK_PORT}/_vision_day_limit", json={"on": True})
+    ev = send_img("а это?")
+    tried3 = [x["or_vision"] for x in httpx.get(f"http://127.0.0.1:{MOCK_PORT}/_log").json() if "or_vision" in x]
+    last_body = httpx.get(f"http://127.0.0.1:{MOCK_PORT}/_log").json()[-1]["body"]["messages"][-1]["content"]
+    check("картинки: дневной лимит — одна попытка, модели сказано честно, что не прочитано",
+          len(tried3) == len(tried2) + 1 and isinstance(last_body, str) and "дневной лимит" in last_body and "Не выдумывай" in last_body, (len(tried3), str(last_body)[-300:]))
+    httpx.post(f"http://127.0.0.1:{MOCK_PORT}/_vision_day_limit", json={"on": False})
 
     # --- смена модели на платную из списка
     other = next(e for e in b["engines"] if e["provider"] == "openrouter")
@@ -280,8 +304,8 @@ try:
     us = c.get("/api/usage", params={"period": "today"}).json()
     rows = {(m["engine_id"], m["model"]): m for m in us["models"]}
     hd = rows.get(("", "test/free-model:free"))
-    check("расход: Hermes по умолчанию — модель из config.yaml Hermes, бесплатная (3 ответа, один с фото); у остановленного ответа токенов нет",
-          hd and hd["kind"] == "free" and hd["or_free"] and hd["requests"] == 3 and hd["input_tokens"] == 2400 and hd["tokens_unknown"] == 1, us["models"])
+    check("расход: Hermes по умолчанию — модель из config.yaml Hermes, бесплатная (5 ответов, два с фото); у остановленного ответа токенов нет",
+          hd and hd["kind"] == "free" and hd["or_free"] and hd["requests"] == 5 and hd["input_tokens"] == 4800 and hd["tokens_unknown"] == 1, us["models"])
     fr = rows.get((other["id"], other["model"]))
     check("расход: бесплатная модель OpenRouter посчитана, $0", fr and fr["kind"] == "free" and fr["requests"] == 1 and fr["or_free"] and fr["cost_usd"] == 0, fr)
     pr = rows.get((paid["id"], paid["model"]))
