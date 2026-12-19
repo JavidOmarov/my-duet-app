@@ -1083,11 +1083,44 @@ async def admin_status(user=Depends(auth.admin_user)):
     }
 
 
+@app.get("/vision/v1/models")
+async def vision_proxy_models(request: Request):
+    """Для Hermes: приложение как «модель для картинок» (auxiliary.vision.base_url)."""
+    if not vision.check_token(request.headers.get("authorization", "")):
+        return JSONResponse({"error": {"message": "bad key", "code": 401}}, status_code=401)
+    return {"object": "list", "data": [{"id": vision.PROXY_MODEL, "object": "model", "owned_by": "my-duet"}]}
+
+
+@app.post("/vision/v1/chat/completions")
+async def vision_proxy_chat(request: Request):
+    """Hermes присылает сюда картинки, которые агент смотрит сам (vision_analyze, скриншоты, видео).
+    Приложение перебирает бесплатные модели OpenRouter по очереди и отвечает как обычная модель."""
+    if not vision.check_token(request.headers.get("authorization", "")):
+        return JSONResponse({"error": {"message": "My Duet: bad key for /vision", "code": 401}}, status_code=401)
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse({"error": {"message": "body is not JSON", "code": 400}}, status_code=400)
+    active = [r.get("trace") for r in RUNS.values() if r.get("trace") is not None]
+    trace = active[0] if len(active) == 1 else None  # если ответ идёт один — пишем попытки в его «Лог»
+    status, out = await vision.proxy_chat(body if isinstance(body, dict) else {}, trace=trace)
+    if status == 200 and isinstance(body, dict) and body.get("stream"):
+        chunk = {"id": out["id"], "object": "chat.completion.chunk", "created": out["created"], "model": out["model"],
+                 "choices": [{"index": 0, "delta": {"role": "assistant", "content": out["choices"][0]["message"]["content"]},
+                              "finish_reason": "stop"}]}
+
+        async def gen():
+            yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+            yield "data: [DONE]\n\n"
+        return StreamingResponse(gen(), media_type="text/event-stream")
+    return JSONResponse(out, status_code=status)
+
+
 @app.post("/api/admin/vision-fallback")
 async def admin_vision_fallback(user=Depends(auth.admin_user)):
     """Кнопка в «Состоянии»: заново подобрать запасные модели для картинок и записать их в config.yaml Hermes."""
     res = await vision.ensure_fallback(force=True)
-    return dict(res, **{k: v for k, v in vision.status().items() if k in ("chain", "primary", "provider")})
+    return dict(res, **{k: v for k, v in vision.status().items() if k in ("chain", "primary", "provider", "proxy")})
 
 
 @app.post("/api/admin/rebuild")

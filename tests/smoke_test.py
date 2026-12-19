@@ -177,7 +177,11 @@ try:
           and "nvidia/nemotron-3.5-super-vl:free" not in chain, chain)
     check("картинки: free_only включён, остальное в config.yaml не тронуто",
           hc["auxiliary"].get("free_only") is True and hc["model"]["default"] == "test/free-model:free" and hc["display"]["skin"] == "default"
-          and hc["auxiliary"]["vision"]["model"] == "nvidia/nemotron-3.5-super-vl:free" and hc["auxiliary"]["compression"]["provider"] == "auto", hc)
+          and hc["auxiliary"]["compression"]["provider"] == "auto", hc)
+    hv = hc["auxiliary"]["vision"]
+    check("картинки агента (vision_analyze): Hermes смотрит их через приложение",
+          hv.get("provider") == "custom" and hv.get("model") == "my-duet/free-vision"
+          and hv.get("base_url") == f"http://127.0.0.1:{APP_PORT}/vision/v1" and len(hv.get("api_key") or "") >= 32, hv)
     txt = (HERMES_CFG / "config.yaml").read_text(encoding="utf-8")
     check("картинки: комментарии сохранены, копия старого файла рядом", "# мой конфиг Hermes" in txt and "# картинки" in txt
           and len(list(HERMES_CFG.glob("config.yaml.bak-myduet-*"))) == 1, txt)
@@ -188,6 +192,27 @@ try:
           and len(list(HERMES_CFG.glob("config.yaml.bak-myduet-*"))) == 1, r)
     png = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
                         "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082")
+
+    # --- то, что агент смотрит сам: Hermes шлёт картинку в приложение, оно перебирает бесплатные модели
+    import base64
+    vurl = f"http://127.0.0.1:{APP_PORT}/vision/v1/chat/completions"
+    hreq = {"model": "my-duet/free-vision", "temperature": 0.1, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Что на скриншоте?"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}}]}]}
+    n0 = len([x for x in httpx.get(f"http://127.0.0.1:{MOCK_PORT}/_log").json() if "or_vision" in x])
+    rv = httpx.post(vurl, json=hreq, headers={"Authorization": "Bearer " + hv["api_key"]}, timeout=120)
+    triedv = [x["or_vision"] for x in httpx.get(f"http://127.0.0.1:{MOCK_PORT}/_log").json() if "or_vision" in x][n0:]
+    check("vision_analyze через приложение: NVIDIA 503, Gemma 429 -> читает следующая бесплатная",
+          rv.status_code == 200 and "RACK-42" in rv.json()["choices"][0]["message"]["content"]
+          and triedv[:3] == ["nvidia/nemotron-3.5-super-vl:free", "google/gemma-4-31b-it:free", "acme/vision-lite:free"]
+          and "openai/gpt-9-vision" not in triedv, (rv.status_code, rv.text[:300], triedv))
+    rbad = httpx.post(vurl, json=hreq, headers={"Authorization": "Bearer nope"})
+    check("vision_analyze через приложение: чужой ключ -> 401, без запросов к моделям", rbad.status_code == 401
+          and len([x for x in httpx.get(f"http://127.0.0.1:{MOCK_PORT}/_log").json() if "or_vision" in x]) == n0 + len(triedv), rbad.status_code)
+    st = c.get("/api/admin/status").json().get("vision") or {}
+    check("«Состояние»: видно, что картинки агента идут через приложение, и последний запрос",
+          (st.get("proxy") or {}).get("active") and ((st.get("proxy") or {}).get("last") or [{}])[0].get("model") == "acme/vision-lite:free"
+          and st.get("primary") == "nvidia/nemotron-3.5-super-vl:free", st.get("proxy"))
 
     def send_img(text):
         upi = c.post("/api/uploads", files={"upload": ("image.png", png, "image/png")}).json()

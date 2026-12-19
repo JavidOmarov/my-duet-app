@@ -1101,12 +1101,20 @@
 
   function visionBlock(v) {
     const sub = h("div", { class: "sub" });
+    const proxyLine = h("div", { class: "sub" });
     const badge = h("span", { class: "badge" });
     const fill = (x) => {
       const chain = (x.chain || []).join(", ") || "нет";
       sub.textContent = `Основная: ${x.primary || "по умолчанию"} · запасные (только бесплатные): ${chain}` +
         (x.status ? ` · ${x.status}` : "") + (x.backup ? ` · копия старого файла: ${x.backup}` : "") +
         (x.read_error ? ` · ${x.read_error}` : "") + (x.auto === false ? " · автонастройка выключена (VISION_FALLBACK_AUTO=false)" : "");
+      const px = x.proxy || {};
+      const last = (px.last || [])[0];
+      const lastTxt = last ? ` · последний раз: ${last.ok ? "прочитала " + last.model + " за " + last.sec + "s" : "не прочитано: " + (last.reason || "")}` : "";
+      proxyLine.textContent = px.active
+        ? `Картинки, которые агент смотрит сам (vision_analyze, скриншоты): через приложение, бесплатные модели по очереди${lastTxt}`
+        : (px.enabled === false ? "Картинки агента: напрямую через Hermes (VISION_PROXY=false)"
+          : "Картинки агента: пока напрямую через Hermes" + (x.proxy_status ? ` · ${x.proxy_status}` : ""));
       const ok = (x.chain || []).length > 0;
       badge.className = "badge " + (ok ? "ok" : "bad");
       badge.textContent = ok ? "есть запасные" : "нет запасных";
@@ -1119,7 +1127,7 @@
       finally { btn.disabled = false; }
     } }, "Обновить запасные модели");
     return h("div", { class: "list", style: "margin-top:10px" },
-      h("div", { class: "list-row" }, h("div", { class: "grow" }, h("b", {}, "Картинки (модель Hermes для фото)"), sub), badge, btn));
+      h("div", { class: "list-row" }, h("div", { class: "grow" }, h("b", {}, "Картинки (модель Hermes для фото)"), sub, proxyLine), badge, btn));
   }
 
   async function adminLogs() {

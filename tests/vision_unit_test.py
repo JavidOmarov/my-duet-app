@@ -197,6 +197,86 @@ r = asyncio.run(vision.describe_image(img, "p.png", "", key="", models=["a:free"
 check("нет ключа — понятная причина, без запросов", not r["ok"] and not calls and "ключа" in r["reason"], r)
 vision._save_description(img, "c:free", "Шкаф")
 check("описание сохранено рядом с файлом", (vision.cached_description(img) or {}).get("text") == "Шкаф")
+
+# ---------- приложение как «модель для картинок» Hermes (vision_analyze идёт через приложение)
+PX = {"provider": "custom", "model": vision.PROXY_MODEL, "base_url": "http://127.0.0.1:3000/vision/v1", "api_key": "t" * 40}
+px_new, _ = vision.set_vision_keys_text(base, PX)
+pv = yaml.safe_load(px_new)["auxiliary"]["vision"]
+check("прокси: ключи auxiliary.vision поставлены", all(pv[k] == v for k, v in PX.items()) and pv["timeout"] == 120, px_new)
+check("прокси: комментарии, соседние блоки и пометка на месте",
+      "# побочные задачи" in px_new and "# фото" in px_new and px_new.count(vision.PROXY_NOTE) == 1
+      and vision._without_keys(yaml.safe_load(px_new)) == vision._without_keys(yaml.safe_load(base)), px_new)
+px_again, _ = vision.set_vision_keys_text(px_new, PX)
+check("прокси: повторный запуск ничего не меняет", px_again == px_new)
+back, _ = vision.set_vision_keys_text(px_new, {"provider": "openrouter", "model": "nvidia/nemotron-3.5-super-vl:free",
+                                                "base_url": None, "api_key": None})
+check("прокси: возврат как было (тот же YAML, пометки нет)", yaml.safe_load(back) == yaml.safe_load(base)
+      and vision.PROXY_NOTE not in back, back)
+nv, _ = vision.set_vision_keys_text("model:\n  default: x\n", PX)
+check("прокси: нет auxiliary — блок добавлен", (yaml.safe_load(nv).get("auxiliary") or {}).get("vision", {}).get("model") == vision.PROXY_MODEL
+      and yaml.safe_load(nv)["model"]["default"] == "x", nv)
+crlf, _ = vision.set_vision_keys_text(base.replace("\n", "\r\n"), PX)
+check("прокси: CRLF Windows сохранён", "\r\n" in crlf and "\n" not in crlf.replace("\r\n", ""), repr(crlf[-80:]))
+
+# ensure_proxy на настоящем файле: включение, запоминание прежней модели, выключение
+pf = tmpfile(base, bom=True)
+r1 = vision.ensure_proxy(pf, True)
+vis1 = vision.read_vision_config(pf)
+check("ensure_proxy: включил, config указывает на приложение", r1["proxy"] and vision.is_proxy_config(vis1)
+      and vis1["provider"] == "custom" and vis1["base_url"] == vision.proxy_base_url(), (r1, vis1))
+check("ensure_proxy: BOM сохранён, прежняя модель запомнена", pf.read_bytes().startswith(b"\xef\xbb\xbf")
+      and vision.primary_model(vis1) == "nvidia/nemotron-3.5-super-vl:free", vision.load_state())
+check("ensure_proxy: пароль приложения в config.yaml", vision.check_token("Bearer " + vis1["api_key"])
+      and not vision.check_token("Bearer wrong") and not vision.check_token(""), vis1.get("api_key", "")[:10])
+r2 = vision.ensure_proxy(pf, True)
+check("ensure_proxy: второй раз без изменений", not r2.get("changed") and r2["proxy"], r2)
+check("ensure_proxy: без ключа OpenRouter ничего не включает", not vision.ensure_proxy(tmpfile(base), False)["proxy"])
+os.environ["VISION_PROXY"] = "false"
+r3 = vision.ensure_proxy(pf, True)
+os.environ.pop("VISION_PROXY")
+check("VISION_PROXY=false: вернул прежнюю модель для картинок", yaml.safe_load(pf.read_bytes().decode("utf-8-sig")) == yaml.safe_load(base)
+      and r3.get("changed"), (r3, pf.read_text(encoding="utf-8-sig")))
+
+# сам ответ Hermes: перебор бесплатных моделей
+from server import usage  # noqa: E402
+usage.openrouter_key = lambda: ("k", "test")
+
+
+async def _models(video):
+    return ["a:free", "b:free", "paid/model"]
+vision.proxy_models = _models
+hermes_req = {"model": vision.PROXY_MODEL, "temperature": 0.1, "max_tokens": 900,
+              "messages": [{"role": "user", "content": [{"type": "text", "text": "Опиши"},
+                                                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]}
+SCRIPT.clear()
+SCRIPT.update({"a:free": [(503, {"error": {"message": "content safety screening is temporarily unavailable"}})], "b:free": [ok]})
+calls.clear()
+st, out = asyncio.run(vision.proxy_chat(hermes_req))
+check("прокси: NVIDIA 503 -> следующая бесплатная, ответ в формате OpenAI", st == 200 and out["choices"][0]["message"]["content"] == "Шкаф"
+      and calls == ["a:free", "b:free"], (st, out, calls))
+check("прокси: платная модель не пробовалась", "paid/model" not in calls, calls)
+SCRIPT.clear()
+SCRIPT.update({"a:free": [busy] * 3, "b:free": [busy] * 3})
+calls.clear()
+vision.call_free_models.__kwdefaults__  # noqa: B018
+orig_cfm = vision.call_free_models
+
+
+async def quick(*a, **k):
+    k["pause_sec"] = 0
+    return await orig_cfm(*a, **k)
+vision.call_free_models = quick
+st, out = asyncio.run(vision.proxy_chat(hermes_req))
+check("прокси: все заняты (два круга) -> 503 с понятной причиной", st == 503 and "My Duet" in out["error"]["message"]
+      and calls == ["a:free", "b:free", "a:free", "b:free"], (st, out, calls))
+SCRIPT.clear()
+SCRIPT.update({"a:free": [(429, {"error": {"message": "Rate limit exceeded: free-models-per-day"}})]})
+calls.clear()
+st, out = asyncio.run(vision.proxy_chat(hermes_req))
+check("прокси: дневной лимит -> 429 сразу", st == 429 and calls == ["a:free"] and "дневной лимит" in out["error"]["message"], (st, out))
+vision.call_free_models = orig_cfm
+st, out = asyncio.run(vision.proxy_chat({"messages": []}))
+check("прокси: пустой запрос -> 400", st == 400)
 vision.httpx.AsyncClient = real_client
 
 bad = [n for n, ok in results if not ok]
