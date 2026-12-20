@@ -158,7 +158,8 @@ try:
     sysmsg = log["body"]["messages"][0]["content"]
     check("в Hermes ушёл системный промпт агента + бриф проекта", "Бюджет 300 AZN" in sysmsg and "Отвечай коротко" in sysmsg)
     check("вложение дошло до модели", "заметка 42" in json.dumps(log["body"]["messages"][-1], ensure_ascii=False))
-    check("заголовки сессии Hermes", log["session_id"] == f"myduet-{chat['id']}" and log["session_key"] == "myduet:admin", log)
+    check("заголовки Hermes: память пользователя есть, историю чата даёт приложение (без X-Hermes-Session-Id)",
+          log["session_id"] is None and log["session_key"] == "myduet:admin", log)
     check("модель по умолчанию: hermes-agent, без provider", log["body"]["model"] == "hermes-agent" and "provider" not in log["body"])
     full = c.get(f"/api/chats/{chat['id']}").json()
     check("переписка сохранена (2 сообщения, инструмент записан)", len(full["messages"]) == 2 and full["messages"][1]["tools"], len(full["messages"]))
@@ -260,6 +261,10 @@ try:
     log = httpx.get(f"http://127.0.0.1:{MOCK_PORT}/_log").json()[-1]
     check("выбранная модель ушла в Hermes с provider", log["body"]["model"] == other["model"] and log["body"].get("provider"), log["body"].get("model"))
     check("история передана целиком (stateless API)", len(log["body"]["messages"]) >= 4)
+    prev = [m for m in log["body"]["messages"] if m["role"] == "assistant"]
+    check("история: перед старым ответом список инструментов, которые Hermes тогда запускал",
+          prev and prev[0]["content"].startswith("[В этом ответе ты уже делал") and "- " in prev[0]["content"].split("]")[0],
+          prev[0]["content"][:200] if prev else prev)
 
     # --- остановка и фоновое сохранение
     chat2 = c.post("/api/chats", json={"engine_id": ""}).json()

@@ -36,10 +36,10 @@ def _hermes_headers(session_id: str, user: dict) -> dict:
     if config.HERMES_API_KEY:
         h["Authorization"] = f"Bearer {config.HERMES_API_KEY}"
     if config.ENGINE_MODE == "hermes":
-        # Одна сессия Hermes на один чат приложения, долговременная память — общая для пользователя.
+        # Долговременная память Hermes (X-Hermes-Session-Key) — общая для пользователя, работает всегда.
         if config.HERMES_SEND_SESSION_ID:
-            # Hermes берёт историю чата из своей базы (с вызовами инструментов и их результатами), а не из запроса.
-            # false — Hermes берёт переписку, которую прислало приложение: только текст, запрос намного меньше.
+            # true: Hermes берёт историю чата из своей базы (с выводом инструментов), а не из запроса.
+            # false (по умолчанию): Hermes берёт переписку, которую прислало приложение, запрос намного меньше.
             h["X-Hermes-Session-Id"] = f"myduet-{session_id}"
         h["X-Hermes-Session-Key"] = f"myduet:{user['username']}"[:256]
     return h

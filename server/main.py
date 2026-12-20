@@ -551,8 +551,32 @@ def _openai_messages(chat: dict, user: dict, history: list[dict], descs: dict | 
             if images:
                 msgs.append({"role": "user", "content": [{"type": "text", "text": content}] + images})
                 continue
+        if m["role"] == "assistant" and not config.HERMES_SEND_SESSION_ID:
+            content = _tools_note(m) + content
         msgs.append({"role": m["role"], "content": content})
     return msgs
+
+
+TOOLS_NOTE_MAX = 12
+
+
+def _tools_note(m: dict) -> str:
+    """Когда историю чата даёт приложение, Hermes не видит своих прошлых инструментов. Чтобы он помнил,
+    что уже делал в этом чате, перед старым ответом идёт короткий список: какой инструмент и с чем (без вывода)."""
+    try:
+        tools = json.loads(m.get("tools") or "[]")
+    except ValueError:
+        return ""
+    lines = []
+    for t in tools if isinstance(tools, list) else []:
+        if not isinstance(t, dict) or not t.get("name"):
+            continue
+        d = " ".join(str(t.get("detail") or "").split())[:160]
+        lines.append(f"- {t['name']}" + (f": {d}" if d else ""))
+    if not lines:
+        return ""
+    more = f"\n- …и ещё {len(lines) - TOOLS_NOTE_MAX}" if len(lines) > TOOLS_NOTE_MAX else ""
+    return "[В этом ответе ты уже делал (инструменты, без их вывода):\n" + "\n".join(lines[:TOOLS_NOTE_MAX]) + more + "]\n\n"
 
 
 def _cc_prompt(chat: dict, history: list[dict], resume: bool) -> str:
@@ -738,7 +762,7 @@ def _log_prompt_size(trace, msgs: list[dict], ev: dict | None) -> None:
     if pt > max(30000, est * 3):
         trace.line(f"размер запроса: приложение отправило ~{est} токенов ({sent} символов), модель получила {int(pt)}. "
                    f"Остальное добавил Hermes: его системный промпт с инструментами и его собственная история этого чата "
-                   f"с результатами инструментов (HERMES_SEND_SESSION_ID в .env)", 30)
+                   f"с результатами инструментов (HERMES_SEND_SESSION_ID=true в .env)", 30)
 
 
 def _log_vision(trace, since: float) -> None:

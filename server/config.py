@@ -86,9 +86,10 @@ HERMES_API_KEY = os.environ.get("HERMES_API_KEY", "")
 # без Hermes, то есть без инструментов, памяти и подагентов.
 ENGINE_MODE = os.environ.get("ENGINE_MODE", "hermes").strip().lower()
 HERMES_TIMEOUT = float(os.environ.get("HERMES_TIMEOUT", "900"))
-# true — Hermes ведёт историю каждого чата у себя (с результатами инструментов): помнит, что делал, но запрос
-# растёт. false — Hermes берёт переписку из приложения (только текст): запрос меньше, ответы быстрее.
-HERMES_SEND_SESSION_ID = _bool("HERMES_SEND_SESSION_ID", True)
+# false (по умолчанию) — Hermes берёт переписку чата из приложения: все сообщения, описания фото и список
+# инструментов, которые он запускал (без их огромного вывода). Запрос маленький, ответы быстрее.
+# true — Hermes ведёт историю каждого чата у себя целиком, с выводом инструментов: запрос растёт до сотен тысяч токенов.
+HERMES_SEND_SESSION_ID = _bool("HERMES_SEND_SESSION_ID", False)
 # Имена провайдеров в Hermes, если отличаются от имён в config/engine.yaml. Формат: openrouter=openrouter,nvidia=nvidia
 HERMES_PROVIDER_MAP = dict(
     pair.split("=", 1) for pair in os.environ.get("HERMES_PROVIDER_MAP", "").split(",") if "=" in pair
